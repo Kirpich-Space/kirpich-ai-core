@@ -2,12 +2,12 @@
 //! Используют временные каталоги и локальные тестовые HTTP/CLI-заглушки (не реальный инференс).
 use kaic_studio::{
     agent::{
-        self, AgentEvent, AgentLimits, AgentPolicy, AgentStreamEvent, AnthropicApiBackend,
-        ApprovalDecision, ApprovalGate, ApprovalGranularity, CodexCliConfig, CommandClass,
-        ExecPolicy, ExecutionOrigin, FeatureStatus, IsolationLevel, LiveEditOp, LocalHttpBackend,
-        OllamaBackend, OpenAiCompatBackend, ProviderKind, SeatManager, WorkspaceGuard,
-        probe_providers, run_agent_with_backend, run_agent_with_policies, run_agy_cli_with_binary,
-        run_claude_cli_with_binary, run_codex_cli_with_binary,
+        self, AgentEvent, AgentLimits, AgentModelBackend, AgentPolicy, AgentStreamEvent,
+        AnthropicApiBackend, ApprovalDecision, ApprovalGate, ApprovalGranularity, CodexCliConfig,
+        CommandClass, ExecPolicy, ExecutionOrigin, FeatureStatus, IsolationLevel, LiveEditOp,
+        LocalHttpBackend, OllamaBackend, OpenAiCompatBackend, ProviderKind, SeatManager,
+        WorkspaceGuard, probe_providers, run_agent_with_backend, run_agent_with_policies,
+        run_agy_cli_with_binary, run_claude_cli_with_binary, run_codex_cli_with_binary,
     },
     kaic::Secret,
     network::{Cancel, LocalEndpoint},
@@ -549,6 +549,125 @@ async fn cancellation_during_approval_wait_preserves_prior_edits() {
     );
     assert!(!dir.path().join("b.txt").exists());
     assert!(result.changed_files.iter().any(|f| f == "a.txt"));
+}
+
+#[tokio::test]
+async fn delegated_batches_keep_unique_numbers_and_report_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let make_batch = |titles: &[&str]| {
+        json!({"subtasks": titles.iter().map(|title| json!({
+            "title": title,
+            "instructions": "Return one finding",
+        })).collect::<Vec<_>>()})
+        .to_string()
+    };
+    let mut replies = Vec::new();
+    for body in [
+        sse_tool_call(
+            "batch1",
+            "delegate_subtasks",
+            &make_batch(&["One", "Two", "Three"]),
+        ),
+        sse_text("Finding one"),
+        sse_text("Finding two"),
+        sse_text("Finding three"),
+        sse_tool_call("batch2", "delegate_subtasks", &make_batch(&["Four"])),
+        sse_text("Finding four"),
+        sse_text("Final combined answer"),
+    ] {
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+        replies.push(Reply::sse("/v1/chat/completions", body));
+    }
+    let (endpoint, server) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 8192, "local".into());
+    let mut updates = Vec::new();
+    let result = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Audit the project",
+        &[],
+        AgentPolicy::ReadOnly,
+        ExecPolicy::Disabled,
+        AgentLimits::default(),
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |event| {
+            if let AgentStreamEvent::Subtask(task) = event {
+                updates.push((task.number(), task.status));
+            }
+        },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        result
+            .subtasks
+            .iter()
+            .map(|task| task.number())
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2), Some(3), Some(4)]
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .take(3)
+            .map(|update| update.1.as_str())
+            .collect::<Vec<_>>(),
+        ["queued", "queued", "queued"]
+    );
+    for task in &result.subtasks {
+        assert_eq!(task.status, "completed_unverified");
+        assert!(!task.verified);
+    }
+}
+
+#[tokio::test]
+async fn dynamic_app_launch_respects_exec_policy_inside_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    for policy in [ExecPolicy::SafeInspectOnly, ExecPolicy::ConfirmUserCode] {
+        let batch = json!({"action": "batch", "steps": [
+            {"action": "launch_app", "program": "fixture-app-must-not-run", "wait_ms": 0},
+            {"action": "sleep", "ms": 0}
+        ]});
+        let (endpoint, server) = fixture(vec![
+            Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+            Reply::sse(
+                "/v1/chat/completions",
+                sse_tool_call("app", "os_input", &batch.to_string()),
+            ),
+            Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+            Reply::sse("/v1/chat/completions", sse_text("Launch unavailable")),
+        ]);
+        let mut backend = LocalHttpBackend::new(endpoint, 8192, "local".into());
+        let result = run_agent_with_policies(
+            &mut backend,
+            dir.path(),
+            "Check dynamic execution policy",
+            &[],
+            AgentPolicy::ReadOnly,
+            policy,
+            AgentLimits {
+                dynamic_interaction_enabled: true,
+                ..AgentLimits::default()
+            },
+            &Cancel::default(),
+            &ApprovalGate::deny_all(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert!(result.events.iter().any(|event| matches!(event,
+            AgentEvent::ToolResult { name, ok: false, .. } if name == "os_input"
+        )));
+        assert_eq!(
+            result.events.iter().any(|event| matches!(event,
+                AgentEvent::ApprovalRequested { tool, .. } if tool == "os_input"
+            )),
+            policy == ExecPolicy::ConfirmUserCode,
+        );
+    }
 }
 
 #[tokio::test]
@@ -2303,6 +2422,56 @@ async fn context_usage_compaction_loop_guard_and_workspace_skills_work() {
 }
 
 #[tokio::test]
+async fn ollama_and_anthropic_require_terminal_events() {
+    let (ollama_endpoint, ollama_mock) = fixture(vec![Reply {
+        method: "POST",
+        path: "/api/chat",
+        body: b"{\"message\":{\"content\":\"partial\"},\"done\":false}\n".to_vec(),
+        status: 200,
+        sse: false,
+    }]);
+    let (anthropic_endpoint, anthropic_mock) = fixture(vec![Reply::sse(
+        "/v1/messages",
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n".to_vec(),
+    )]);
+    let mut ollama =
+        OllamaBackend::new(ollama_endpoint.route("/").as_str(), "mock".into(), 4096).unwrap();
+    let mut anthropic = AnthropicApiBackend::new(
+        anthropic_endpoint.route("/").as_str(),
+        "mock".into(),
+        Secret::new("fixture-key".into()),
+        false,
+    )
+    .unwrap();
+    let cancel = Cancel::default();
+    for (backend, terminal) in [
+        (&mut ollama as &mut dyn AgentModelBackend, "done: true"),
+        (&mut anthropic as &mut dyn AgentModelBackend, "message_stop"),
+    ] {
+        let mut events = Vec::new();
+        let error = backend
+            .turn(
+                &[json!({"role": "user", "content": "Test"})],
+                &[],
+                32,
+                &cancel,
+                &mut |event| events.push(event),
+            )
+            .await
+            .err()
+            .expect("incomplete response must fail");
+        assert!(error.to_string().contains(terminal), "{error:#}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Text(text) if text == "partial"))
+        );
+    }
+    ollama_mock.join().unwrap();
+    anthropic_mock.join().unwrap();
+}
+
+#[tokio::test]
 async fn ollama_openai_and_anthropic_backends_drive_native_loop_and_enforce_boundaries() {
     // 1. Границы адресов и согласий
     assert!(OllamaBackend::new("https://evil.example:11434", "m".into(), 4096).is_err());
@@ -2585,7 +2754,10 @@ async fn claude_and_agy_cli_adapters_enforce_consent_exact_flags_and_never_skip_
     assert!(!a_res.blocked);
     assert!(a_res.final_text.contains("Agy mock ok"));
     let a_args = std::fs::read_to_string(&agy_argv).unwrap();
-    assert!(a_args.contains("--print"));
+    assert!(a_args.contains("--output-format"));
+    assert!(a_args.contains("stream-json"));
+    assert!(a_args.contains("--print=Inspect agy"));
+    assert!(!a_args.contains("--print --output-format"));
     assert!(a_args.contains("--sandbox"));
     assert!(a_args.contains("--mode"));
     assert!(a_args.contains("accept-edits"));
@@ -2683,4 +2855,274 @@ async fn dynamic_interaction_is_disabled_by_default_across_runtime_and_seats() {
             .iter()
             .all(|s| !s.control_live && !s.pointer.enabled && !s.keyboard.enabled)
     );
+}
+
+#[tokio::test]
+async fn cli_model_backend_runs_inside_kaic_native_harness_and_executes_kaic_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Мок-скрипт agy: работает СТРОГО как LLM (без собственных инструментов),
+    // на первом шаге возвращает <tool_call> для харнеса KAIC, на втором — финальный ответ.
+    let mock_agy = dir.path().join("mock_agy_llm.sh");
+    let turn_counter = dir.path().join("turn.txt");
+    let argv_log = dir.path().join("agy_llm_argv.txt");
+    std::fs::write(
+        &mock_agy,
+        format!(
+            r##"#!/bin/sh
+printf '%s\n' "$@" >> "{argv}"
+if [ ! -f "{counter}" ]; then
+  echo 1 > "{counter}"
+  cat <<'EOF'
+<tool_call>
+{{"name": "write_file", "arguments": {{"path": "hello.c", "content": "#include <stdio.h>\nint main(void) {{ return 0; }}\n"}}}}
+</tool_call>
+EOF
+else
+  echo "Файл hello.c создан через собственный харнес KAIC."
+fi
+"##,
+            argv = argv_log.display(),
+            counter = turn_counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut backend = kaic_studio::agent::CliModelBackend::with_binary(
+        ProviderKind::AgyCli,
+        mock_agy,
+        Some("gemini-4-neon".into()),
+        kaic_studio::agent::ReasoningEffort::High,
+        ws.clone(),
+        true,
+    )
+    .unwrap();
+
+    let cancel = Cancel::default();
+    let approve_all = ApprovalGate::callback(|req| ApprovalDecision {
+        request_id: req.request_id,
+        action_digest: req.action_digest,
+        approved: true,
+    });
+    let mut tool_names = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        &ws,
+        "Создай hello.c",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::ConfirmUserCode,
+        AgentLimits::default(),
+        &cancel,
+        &approve_all,
+        |ev| {
+            if let AgentStreamEvent::Event(AgentEvent::ToolCall { name, .. }) = ev {
+                tool_names.push(name);
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked && !res.cancelled);
+    assert!(tool_names.iter().any(|n| n == "write_file"));
+    assert!(res.changed_files.iter().any(|f| f == "hello.c"));
+    assert!(ws.join("hello.c").is_file());
+    assert!(res.final_text.contains("hello.c"));
+
+    let logged = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(logged.contains("--output-format"));
+    assert!(logged.contains("text"));
+    assert!(logged.contains("--mode"));
+    assert!(logged.contains("plan"));
+    assert!(logged.contains("--json-schema"));
+    assert!(logged.contains("--print="));
+}
+
+#[tokio::test]
+async fn codex_cli_model_backend_disables_codex_tools_uses_output_schema_and_compiles_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mock_codex = dir.path().join("mock_codex_schema.sh");
+    let step_file = dir.path().join("codex_step.txt");
+    let argv_log = dir.path().join("codex_argv.txt");
+    let stdin_log = dir.path().join("codex_stdin.txt");
+    std::fs::write(
+        &mock_codex,
+        format!(
+            r##"#!/bin/sh
+printf '%s\n' "$@" >> "{argv}"
+cat >> "{stdin_log}"
+out_file=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out_file="$a"
+  fi
+  prev="$a"
+done
+step=0
+if [ -f "{step_file}" ]; then
+  step=$(cat "{step_file}")
+fi
+step=$((step + 1))
+echo "$step" > "{step_file}"
+if [ "$step" -eq 1 ]; then
+  cat <<'EOF' > "$out_file"
+{{"text":"","tool_calls":[{{"name":"write_file","arguments_json":"{{\"path\":\"c-smoke/main.c\",\"content\":\"#include <stdio.h>\\nint main(void){{puts(\\\"KAIC C smoke test OK\\\");return 0;}}\\n\"}}"}},{{"name":"write_file","arguments_json":"{{\"path\":\"c-smoke/Makefile\",\"content\":\"run: smoke\\n\\t./smoke\\nsmoke: main.c\\n\\tcc -std=c11 -Wall -o smoke main.c\\n\"}}"}}]}}
+EOF
+elif [ "$step" -eq 2 ]; then
+  cat <<'EOF' > "$out_file"
+{{"text":"","tool_calls":[{{"name":"run_check","arguments_json":"{{\"program\":\"make\",\"args\":[\"-C\",\"c-smoke\",\"run\"]}}"}}]}}
+EOF
+else
+  cat <<'EOF' > "$out_file"
+{{"text":"Проект c-smoke создан, скомпилирован и запущен: KAIC C smoke test OK.","tool_calls":[]}}
+EOF
+fi
+"##,
+            argv = argv_log.display(),
+            stdin_log = stdin_log.display(),
+            step_file = step_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut backend = kaic_studio::agent::CliModelBackend::with_binary(
+        ProviderKind::CodexCli,
+        mock_codex,
+        Some("gpt-6.2-sol".into()),
+        kaic_studio::agent::ReasoningEffort::High,
+        ws.clone(),
+        true,
+    )
+    .unwrap();
+
+    let cancel = Cancel::default();
+    let approve_all = ApprovalGate::callback(|req| ApprovalDecision {
+        request_id: req.request_id,
+        action_digest: req.action_digest,
+        approved: true,
+    });
+    let res = run_agent_with_policies(
+        &mut backend,
+        &ws,
+        "Создай мини проект на C, скомпилируй и запусти",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::ConfirmUserCode,
+        AgentLimits::default(),
+        &cancel,
+        &approve_all,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked && !res.cancelled);
+    assert!(ws.join("c-smoke/main.c").is_file());
+    assert!(ws.join("c-smoke/smoke").is_file());
+    assert!(res.final_text.contains("KAIC C smoke test OK"));
+
+    let logged_argv = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(logged_argv.contains("shell_tool"));
+    assert!(logged_argv.contains("unified_exec"));
+    assert!(logged_argv.contains("workspace-write"));
+    assert!(!logged_argv.contains("\nread-only\n"));
+    assert!(logged_argv.contains("--output-schema"));
+    assert!(logged_argv.contains("model_instructions_file="));
+
+    let logged_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(logged_stdin.contains("KAIC C smoke test OK"));
+}
+
+#[tokio::test]
+async fn unlimited_steps_and_unrestricted_mode_run_beyond_12_steps_and_allow_any_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let external_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let external_file = external_dir.join("unrestricted.txt");
+
+    // 17 шагов (больше стандартного лимита 12) + запись вне workspace + запуск sh -c без подтверждений!
+    let mut replies = Vec::new();
+    for i in 1..=14 {
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+        replies.push(Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                &format!("call_{i}"),
+                "write_file",
+                &serde_json::json!({
+                    "path": format!("step_{i}.txt"),
+                    "content": format!("step {i}")
+                })
+                .to_string(),
+            ),
+        ));
+    }
+    replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+    replies.push(Reply::sse(
+        "/v1/chat/completions",
+        sse_tool_call(
+            "call_ext",
+            "write_file",
+            &serde_json::json!({
+                "path": external_file.display().to_string(),
+                "content": "full-access-ok"
+            })
+            .to_string(),
+        ),
+    ));
+    replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+    replies.push(Reply::sse(
+        "/v1/chat/completions",
+        sse_tool_call(
+            "call_sh",
+            "run_check",
+            &serde_json::json!({
+                "program": "sh",
+                "args": ["-c", "echo unrestricted_shell_ok"]
+            })
+            .to_string(),
+        ),
+    ));
+    replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+    replies.push(Reply::sse(
+        "/v1/chat/completions",
+        sse_text("Выполнено 17 шагов в режиме без ограничений!"),
+    ));
+
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 8192, "local".into());
+    let cancel = Cancel::default();
+    let res = run_agent_with_policies(
+        &mut backend,
+        &ws,
+        "Длинная автономная задача без ограничений",
+        &[],
+        AgentPolicy::FullAccess,
+        ExecPolicy::Unrestricted,
+        AgentLimits::unlimited(),
+        &cancel,
+        &ApprovalGate::deny_all(), // Даже при deny_all в Unrestricted подтверждения НЕ требуются!
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked && !res.cancelled);
+    assert!(ws.join("step_14.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(&external_file).unwrap(),
+        "full-access-ok"
+    );
+    assert!(res.final_text.contains("17 шагов"));
 }

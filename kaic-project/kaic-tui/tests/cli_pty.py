@@ -50,7 +50,9 @@ def main(binary):
 
         def do_GET(self):
             with lock:
-                if self.path == '/tasks':
+                if self.path == '/task-summaries':
+                    value = dict(tasks=list(tasks.values()), next=None)
+                elif self.path == '/tasks':
                     value = list(tasks.values())
                 elif self.path == '/models':
                     value = []

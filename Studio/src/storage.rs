@@ -176,6 +176,9 @@ pub struct Chat {
     pub updated_at: Option<u64>,
     pub id: Uuid,
     pub title: String,
+    /// Пользователь явно задал название сессии (`/rename` или в меню сессий) — не перезаписывать автоматически.
+    #[serde(default)]
+    pub custom_title: bool,
     pub messages: Vec<Message>,
     #[serde(default)]
     pub status: String,
@@ -202,6 +205,7 @@ impl Chat {
             updated_at: epoch_now(),
             id: Uuid::new_v4(),
             title: "Новый разговор".into(),
+            custom_title: false,
             messages: vec![],
             status: String::new(),
             model: String::new(),
@@ -227,6 +231,10 @@ pub fn default_sd_cli_path() -> String {
     "sd-cli".into()
 }
 
+pub fn default_gui_theme() -> String {
+    "carbon".into()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -237,6 +245,10 @@ pub struct Settings {
     pub context_override: u32,
     pub max_tokens: u32,
     pub language: String,
+    #[serde(default = "default_gui_theme")]
+    pub gui_theme: String,
+    #[serde(default)]
+    pub compute_device: crate::llama::ComputeDevice,
     pub sd_cli_path: String,
 }
 impl Default for Settings {
@@ -249,6 +261,8 @@ impl Default for Settings {
             context_override: 0,
             max_tokens: 1024,
             language: "en".into(),
+            gui_theme: default_gui_theme(),
+            compute_device: crate::llama::ComputeDevice::Auto,
             sd_cli_path: default_sd_cli_path(),
         }
     }
@@ -323,4 +337,51 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     }
     serde_json::from_slice(&fs::read(path)?)
         .context("Некорректный JSON: исходный файл сохранён без изменений")
+}
+
+pub(crate) fn restore_state(data: &Path) -> (SavedState, PathBuf, Option<String>) {
+    let original = data.join("state.json");
+    if let Err(error) = fs::symlink_metadata(&original)
+        && error.kind() == std::io::ErrorKind::NotFound
+    {
+        return (SavedState::default(), original, None);
+    }
+    match load_json::<SavedState>(&original) {
+        Ok(s) => (s, original, None),
+        Err(e) => {
+            let mut candidates = fs::read_dir(data)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|f| {
+                    f.file_name()
+                        .to_string_lossy()
+                        .starts_with("state-recovery-")
+                        && f.path().extension().is_some_and(|x| x == "json")
+                })
+                .collect::<Vec<_>>();
+            candidates
+                .sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
+            for f in candidates {
+                if let Ok(state) = load_json::<SavedState>(&f.path()) {
+                    return (
+                        state,
+                        f.path(),
+                        Some(format!(
+                            "{e:#}. Загружена последняя исправная резервная история; исходный state.json сохранён."
+                        )),
+                    );
+                }
+            }
+            let path = data.join(format!("state-recovery-{}.json", Uuid::new_v4()));
+            (
+                SavedState::default(),
+                path.clone(),
+                Some(format!(
+                    "{e:#}. Новые данные сохраняются отдельно: {}",
+                    path.display()
+                )),
+            )
+        }
+    }
 }

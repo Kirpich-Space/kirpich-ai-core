@@ -55,22 +55,18 @@ fn chip(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    let pal = palette::active(ui.ctx());
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(12.0).color(palette::INK_MUTED));
+        ui.label(RichText::new(key).size(12.0).color(pal.ink_muted));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .monospace()
-                    .size(11.5)
-                    .color(palette::INK),
-            );
+            ui.label(RichText::new(value).monospace().size(11.5).color(pal.ink));
         });
     });
 }
 
 impl Studio {
     pub(super) fn right_panel_ui(&mut self, ui: &mut egui::Ui) {
-        let pal = palette::p();
+        let pal = palette::active(ui.ctx());
         let lang = self.lang();
         const INNER_W: f32 = 280.0;
         ui.set_width(INNER_W);
@@ -373,6 +369,22 @@ impl Studio {
                                             .corner_radius(5);
                                             if ui.add_enabled(!self.busy && avail, btn).clicked() {
                                                 opts.provider = kind;
+                                                if kind.is_external() {
+                                                    opts.external_provider_consent = true;
+                                                }
+                                                if matches!(
+                                                    kind,
+                                                    crate::agent::ProviderKind::CodexCli
+                                                        | crate::agent::ProviderKind::ClaudeCli
+                                                        | crate::agent::ProviderKind::AgyCli
+                                                ) && crate::agent::normalize_cli_model_arg(
+                                                    kind,
+                                                    &opts.provider_model,
+                                                )
+                                                .is_none()
+                                                {
+                                                    opts.provider_model.clear();
+                                                }
                                                 changed = true;
                                             }
                                         }
@@ -463,10 +475,10 @@ impl Studio {
                                                 egui::TextEdit::singleline(&mut opts.provider_model)
                                                     .hint_text(match opts.provider {
                                                         crate::agent::ProviderKind::AnthropicApi => {
-                                                            "claude-sonnet-4-5"
+                                                            "claude-sonnet-5-5"
                                                         }
                                                         crate::agent::ProviderKind::OllamaLocal => {
-                                                            "qwen2.5-coder:14b"
+                                                            "gemma4:26b"
                                                         }
                                                         _ => "model-id",
                                                     })
@@ -491,6 +503,77 @@ impl Studio {
                                                 .size(10.0)
                                                 .color(pal.ink_muted),
                                             );
+                                        }
+                                    } else if matches!(
+                                        opts.provider,
+                                        crate::agent::ProviderKind::CodexCli
+                                            | crate::agent::ProviderKind::ClaudeCli
+                                            | crate::agent::ProviderKind::AgyCli
+                                    ) {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(lang.t("CLI Model", "Модель подписки"))
+                                                .size(11.0)
+                                                .color(pal.ink_muted),
+                                        );
+                                        let presets =
+                                            crate::agent::cli_models_for_provider(opts.provider);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                            for (model_id, title, _) in &presets {
+                                                let normalized_opt =
+                                                    crate::agent::normalize_cli_model_arg(
+                                                        opts.provider,
+                                                        model_id,
+                                                    );
+                                                let current_norm =
+                                                    crate::agent::normalize_cli_model_arg(
+                                                        opts.provider,
+                                                        &opts.provider_model,
+                                                    );
+                                                let sel = normalized_opt == current_norm;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(title).size(11.0).color(
+                                                        if sel { pal.ink } else { pal.ink_muted },
+                                                    ),
+                                                )
+                                                .fill(if sel {
+                                                    pal.surface_2
+                                                } else {
+                                                    pal.surface_0
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if sel { pal.brand } else { pal.line },
+                                                ))
+                                                .corner_radius(5);
+                                                if ui
+                                                    .add_enabled(!self.busy, btn)
+                                                    .on_hover_text(model_id)
+                                                    .clicked()
+                                                {
+                                                    opts.provider_model = normalized_opt
+                                                        .unwrap_or_else(|| model_id.clone());
+                                                    opts.external_provider_consent = true;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::TextEdit::singleline(&mut opts.provider_model)
+                                                    .hint_text(lang.t(
+                                                        "Auto (profile default) or model id",
+                                                        "Авто или свой id модели",
+                                                    ))
+                                                    .margin(egui::Margin::symmetric(8, 4))
+                                                    .desired_width(f32::INFINITY)
+                                                    .font(egui::TextStyle::Monospace),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
                                         }
                                     }
 
@@ -567,6 +650,10 @@ impl Studio {
                                                 crate::agent::AgentPolicy::WorkspaceWrite,
                                                 "workspace-write",
                                             ),
+                                            (
+                                                crate::agent::AgentPolicy::FullAccess,
+                                                "full-access",
+                                            ),
                                         ] {
                                             let sel = opts.agent_policy == pol;
                                             let btn = egui::Button::new(
@@ -617,6 +704,10 @@ impl Studio {
                                                 (
                                                     crate::agent::ExecPolicy::AllowWorkspaceBuilds,
                                                     "allow-builds",
+                                                ),
+                                                (
+                                                    crate::agent::ExecPolicy::Unrestricted,
+                                                    "unrestricted",
                                                 ),
                                             ] {
                                                 let sel = opts.exec_policy == epol;
@@ -691,6 +782,9 @@ impl Studio {
                                         )
                                         .changed()
                                     {
+                                        self.live_canvas
+                                            .seats
+                                            .set_dynamic_interaction(opts.dynamic_interaction_enabled);
                                         changed = true;
                                     }
 
@@ -712,9 +806,9 @@ impl Studio {
                                             {
                                                 pal.line_strong
                                             } else if c.provider.is_external() {
-                                                pal.cloud
+                                                pal.ink_muted
                                             } else {
-                                                pal.local
+                                                pal.warm_accent()
                                             };
                                             ui.horizontal(|ui| {
                                                 icons::dot(ui, dot);

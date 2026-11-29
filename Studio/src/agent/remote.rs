@@ -3,7 +3,7 @@
 //! - `OpenAiCompatBackend`: `/v1/chat/completions` для локальных (LM Studio/vLLM/llama.cpp) или явно разрешённых HTTPS API;
 //! - `AnthropicApiBackend`: нативный `/v1/messages` с потоковой сборкой `tool_use` и `Cancel`.
 
-use super::{AgentModelBackend, ProviderKind};
+use super::{AgentModelBackend, ProviderKind, ReasoningEffort, compat};
 use crate::{
     kaic::Secret,
     llama::{AgentTurnOutput, ToolCall},
@@ -54,18 +54,6 @@ pub fn validate_api_endpoint(raw_url: &str, external_consent: bool) -> Result<(U
         }
     }
     Ok((url, !loopback))
-}
-
-fn join_route(base: &Url, route: &str) -> Url {
-    let mut u = base.clone();
-    let prefix = u.path().trim_end_matches('/');
-    let suffix = route.trim_start_matches('/');
-    if prefix.is_empty() {
-        u.set_path(&format!("/{suffix}"));
-    } else {
-        u.set_path(&format!("{prefix}/{suffix}"));
-    }
-    u
 }
 
 /// Локальный бэкенд Ollama (`/api/chat` NDJSON, строго loopback).
@@ -170,9 +158,19 @@ impl AgentModelBackend for OllamaBackend {
     ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput>> + 'a>> {
         Box::pin(async move {
             let http = api_client()?;
+            let mut ollama_msgs = messages_for_ollama(messages);
+            if let Some(shot_path) = super::vision::latest_vision_image_path(messages)
+                && let Ok((b64, _)) = super::vision::read_image_data_uri(&shot_path)
+            {
+                ollama_msgs.push(json!({
+                    "role": "user",
+                    "content": "[KAIC Vision] Актуальный скриншот экрана с координатной сеткой. Используй координаты (x, y) для move_to / click_at.",
+                    "images": [b64]
+                }));
+            }
             let mut body = json!({
                 "model": self.model,
-                "messages": messages_for_ollama(messages),
+                "messages": ollama_msgs,
                 "stream": true,
                 "options": {
                     "temperature": 0.2,
@@ -202,8 +200,9 @@ impl AgentModelBackend for OllamaBackend {
                 let mut buf = Vec::new();
                 let mut out = AgentTurnOutput::default();
                 let mut tc_idx = 0usize;
+                let mut done = false;
 
-                while let Some(chunk) = bytes.next().await {
+                'stream: while let Some(chunk) = bytes.next().await {
                     let chunk = chunk?;
                     buf.extend_from_slice(&chunk);
                     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
@@ -268,10 +267,14 @@ impl AgentModelBackend for OllamaBackend {
                                     seconds: secs,
                                 });
                             }
+                            done = true;
                             on_event(StreamEvent::Done);
-                            break;
+                            break 'stream;
                         }
                     }
+                }
+                if !done {
+                    bail!("Поток Ollama оборван до done: true; ответ неполный");
                 }
                 if out.text.trim().is_empty() && out.tool_calls.is_empty() {
                     bail!("Ollama завершила шаг без текста и без вызовов инструментов");
@@ -293,6 +296,8 @@ pub struct OpenAiCompatBackend {
     model: String,
     api_key: Option<Secret>,
     external_endpoint: bool,
+    effort: ReasoningEffort,
+    openrouter_sort: super::OpenRouterSort,
 }
 
 impl OpenAiCompatBackend {
@@ -308,7 +313,19 @@ impl OpenAiCompatBackend {
             model,
             api_key,
             external_endpoint,
+            effort: ReasoningEffort::Auto,
+            openrouter_sort: super::OpenRouterSort::Auto,
         })
+    }
+
+    pub fn with_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    pub fn with_openrouter_sort(mut self, sort: super::OpenRouterSort) -> Self {
+        self.openrouter_sort = sort;
+        self
     }
 
     pub fn is_external_endpoint(&self) -> bool {
@@ -335,21 +352,30 @@ impl AgentModelBackend for OpenAiCompatBackend {
     ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput>> + 'a>> {
         Box::pin(async move {
             let http = api_client()?;
-            let mut body = json!({
-                "model": self.model,
-                "messages": messages,
-                "stream": true,
-                "max_tokens": max_tokens,
-                "temperature": 0.2,
-            });
-            if !tools.is_empty() {
-                body["tools"] = json!(tools);
-                body["tool_choice"] = json!("auto");
+            let vision_msgs = super::vision::prepare_openai_messages_with_vision(messages);
+            let mut body = compat::build_openai_compat_body(
+                &self.model,
+                &vision_msgs,
+                tools,
+                max_tokens,
+                self.effort,
+            );
+            let is_openrouter = super::is_openrouter_url(self.base_url.as_str());
+            if is_openrouter
+                && let Some(sort) = self.openrouter_sort.api_value()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("provider".into(), json!({ "sort": sort }));
             }
-            let target = join_route(&self.base_url, "/v1/chat/completions");
+            let target = compat::resolve_openai_chat_url(&self.base_url);
 
             let operation = async {
                 let mut req = http.post(target).json(&body);
+                if is_openrouter {
+                    req = req
+                        .header("HTTP-Referer", "https://kaic.space")
+                        .header("X-Title", "KAIC");
+                }
                 if let Some(k) = &self.api_key
                     && !k.expose().trim().is_empty()
                 {
@@ -495,9 +521,12 @@ fn convert_to_anthropic_payload(
                         let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value =
                             serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                        let clean_id = compat::sanitize_anthropic_tool_id(
+                            tc["id"].as_str().unwrap_or("toolu_0"),
+                        );
                         blocks.push(json!({
                             "type": "tool_use",
-                            "id": tc["id"].as_str().unwrap_or("toolu_0"),
+                            "id": clean_id,
                             "name": tc["function"]["name"],
                             "input": input,
                         }));
@@ -508,7 +537,9 @@ fn convert_to_anthropic_payload(
                 }
             }
             "tool" => {
-                let id = m["tool_call_id"].as_str().unwrap_or("toolu_0");
+                let id = compat::sanitize_anthropic_tool_id(
+                    m["tool_call_id"].as_str().unwrap_or("toolu_0"),
+                );
                 let content = m["content"].as_str().unwrap_or("");
                 let block = json!({
                     "type": "tool_result",
@@ -526,7 +557,17 @@ fn convert_to_anthropic_payload(
             }
             _ => {
                 let text = m["content"].as_str().unwrap_or("");
-                out_msgs.push(json!({"role": "user", "content": text}));
+                if let Some(last) = out_msgs.last_mut()
+                    && last["role"].as_str() == Some("user")
+                {
+                    if let Some(arr) = last["content"].as_array_mut() {
+                        arr.push(json!({"type": "text", "text": text}));
+                    } else if let Some(prev) = last["content"].as_str() {
+                        last["content"] = json!(format!("{prev}\n\n{text}"));
+                    }
+                } else {
+                    out_msgs.push(json!({"role": "user", "content": text}));
+                }
             }
         }
     }
@@ -542,6 +583,8 @@ fn convert_to_anthropic_payload(
             }))
         })
         .collect();
+
+    super::vision::append_anthropic_vision_block(&mut out_msgs, messages);
 
     let mut payload = json!({
         "model": model,
@@ -578,7 +621,7 @@ impl AgentModelBackend for AnthropicApiBackend {
         Box::pin(async move {
             let http = api_client()?;
             let body = convert_to_anthropic_payload(&self.model, messages, tools, max_tokens);
-            let target = join_route(&self.base_url, "/v1/messages");
+            let target = compat::resolve_anthropic_messages_url(&self.base_url);
 
             let operation = async {
                 let r = http
@@ -602,7 +645,8 @@ impl AgentModelBackend for AnthropicApiBackend {
                 let mut out = AgentTurnOutput::default();
                 let mut partial_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
 
-                while let Some(chunk) = bytes.next().await {
+                let mut done = false;
+                'stream: while let Some(chunk) = bytes.next().await {
                     let chunk = chunk?;
                     for &b in &chunk {
                         if b != b'\r' {
@@ -664,7 +708,11 @@ impl AgentModelBackend for AnthropicApiBackend {
                                         _ => {}
                                     }
                                 }
-                                "message_stop" => on_event(StreamEvent::Done),
+                                "message_stop" => {
+                                    done = true;
+                                    on_event(StreamEvent::Done);
+                                    break 'stream;
+                                }
                                 "error" => {
                                     let msg = v["error"]["message"]
                                         .as_str()
@@ -677,6 +725,9 @@ impl AgentModelBackend for AnthropicApiBackend {
                     }
                 }
 
+                if !done {
+                    bail!("Поток Anthropic оборван до message_stop; ответ неполный");
+                }
                 out.tool_calls = partial_calls
                     .into_values()
                     .filter(|tc| !tc.name.trim().is_empty())

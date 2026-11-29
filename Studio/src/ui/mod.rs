@@ -16,7 +16,7 @@ mod transitions;
 use crate::{
     attachments::Attachment,
     catalog::{self, Model},
-    desktop::{hf, skills},
+    desktop::skills,
     kaic::Task,
     service::{Event, Job, Worker},
     storage::{self, Chat, SavedState},
@@ -86,8 +86,9 @@ impl Studio {
         Self::from_context(&cc.egui_ctx, data)
     }
     pub fn from_context(ctx: &egui::Context, data: PathBuf) -> Self {
-        configure_style(ctx);
-        let (mut state, path, error) = restore_state(&data);
+        let (mut state, path, error) = storage::restore_state(&data);
+        let init_theme = palette::GuiTheme::from_code(&state.settings.gui_theme);
+        apply_theme_style(ctx, init_theme);
         for c in &mut state.chats {
             if let Some(m) = c.messages.last_mut()
                 && m.role == "assistant"
@@ -113,8 +114,7 @@ impl Studio {
             state.chats.push(Chat::new());
         }
         let (mut models, catalog_warnings) =
-            catalog::discover(std::path::Path::new(catalog::MODEL_ROOT));
-        models.extend(hf::registered(&data));
+            catalog::discover_with_hf(std::path::Path::new(catalog::MODEL_ROOT), Some(&data));
         let hf = models::HfPanel::new(data.clone());
         merge_media_models(&mut models, std::path::Path::new(catalog::MODEL_ROOT));
         if !hf.directory.is_empty() {
@@ -128,6 +128,8 @@ impl Studio {
         }
         let repaint = ctx.clone();
         let worker = Worker::new(move || repaint.request_repaint());
+        let repaint_cli = ctx.clone();
+        crate::agent::warm_cli_models_async(move || repaint_cli.request_repaint());
         let disk_skills = skills::discover();
         let init_lang = i18n::Lang::from_code(&state.settings.language);
         Self {
@@ -540,12 +542,15 @@ impl Studio {
     }
     fn top(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
+        let pal = palette::active(ui.ctx());
+        let cur_theme = palette::current_theme(ui.ctx());
+        let win_w = ui.ctx().content_rect().width();
         egui::Panel::top("навигация")
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette::SURFACE_1)
-                    .stroke(Stroke::new(1.0, palette::LINE))
+                    .fill(pal.surface_1)
+                    .stroke(Stroke::new(1.0, pal.line))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ui, |ui| {
@@ -571,29 +576,69 @@ impl Studio {
                         }
                     });
                     ui.add_space(4.0);
-                    icons::mark_sized(ui, 20.0);
-                    ui.label(
-                        RichText::new("KAIC Studio")
-                            .strong()
-                            .size(13.5)
-                            .color(palette::INK),
-                    );
-                    ui.label(RichText::new("·").color(palette::LINE_STRONG));
-                    let title = if self.settings_open {
-                        lang.t("Settings", "Настройки")
-                    } else {
-                        match self.tab {
-                            Tab::Models => lang.t("Models & Downloads", "Модели и загрузки"),
-                            Tab::Workspace => lang.t("Live Workspace", "Живой холст"),
-                            Tab::Chat => lang.chat_title(self.state.chats[self.active].title.as_str()),
+                    icons::wordmark(ui, 20.0);
+                    egui::Frame::new()
+                        .fill(pal.surface_2)
+                        .stroke(Stroke::new(1.0, pal.line))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Studio")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(pal.brand_text),
+                            );
+                        });
+                    if win_w >= 980.0 {
+                        ui.add_space(6.0);
+                        for (tab, label) in [
+                            (Tab::Chat, lang.t("Chat", "Диалог")),
+                            (Tab::Models, lang.t("Models", "Модели")),
+                            (Tab::Workspace, lang.t("Canvas", "Холст")),
+                        ] {
+                            let active = self.tab == tab && !self.settings_open;
+                            let pill = egui::Button::new(RichText::new(label).size(11.5).color(
+                                if active { pal.ink } else { pal.ink_muted },
+                            ))
+                            .fill(if active {
+                                pal.surface_2
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active { pal.brand } else { pal.line },
+                            ))
+                            .corner_radius(8)
+                            .min_size(egui::vec2(0.0, 24.0));
+                            if ui.add(pill).clicked() {
+                                self.tab = tab;
+                                self.settings_open = false;
+                            }
                         }
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title).size(13.0).color(palette::INK_MUTED),
-                        )
-                        .truncate(),
-                    );
+                    } else {
+                        ui.label(RichText::new("·").color(pal.line_strong));
+                        let title = if self.settings_open {
+                            lang.t("Settings", "Настройки")
+                        } else {
+                            match self.tab {
+                                Tab::Models => {
+                                    lang.t("Models & Downloads", "Модели и загрузки")
+                                }
+                                Tab::Workspace => lang.t("Live Workspace", "Живой холст"),
+                                Tab::Chat => {
+                                    lang.chat_title(self.state.chats[self.active].title.as_str())
+                                }
+                            }
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).size(13.0).color(pal.ink_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let menu = ui.menu_button("    ", |ui| {
                             for (tab, label) in [
@@ -646,7 +691,7 @@ impl Studio {
                             ui,
                             menu.response.rect,
                             icons::Icon::More,
-                            palette::INK_MUTED,
+                            pal.ink_muted,
                         );
                         menu.response
                             .on_hover_text(lang.t("Studio menu", "Меню студии"));
@@ -670,36 +715,66 @@ impl Studio {
                                 self.right_panel = !self.right_panel;
                             }
                         }
+
+                        // Переключатель темы оформления Carbon / Bone в верхней панели
+                        let (theme_lbl, theme_dot) = match cur_theme {
+                            palette::GuiTheme::Carbon => ("Carbon", pal.brand),
+                            palette::GuiTheme::Bone => ("Bone", pal.brand_text),
+                        };
+                        let theme_pill = egui::Frame::new()
+                            .fill(pal.surface_0)
+                            .stroke(Stroke::new(1.0, pal.line))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::dot(ui, theme_dot);
+                                    ui.label(RichText::new(theme_lbl).size(11.5).color(pal.ink));
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_text(lang.t(
+                                "Switch interface theme (Carbon / Bone)",
+                                "Переключить тему интерфейса (Carbon / Bone)",
+                            ));
+                        if theme_pill.clicked() {
+                            let next = cur_theme.toggle();
+                            self.state.settings.gui_theme = next.code().to_string();
+                            apply_theme_style(ui.ctx(), next);
+                            self.mark_dirty();
+                        }
+
                         // Интерактивная пилюля выбора модели в верхней панели
                         let selected_model = catalog::resolve_selection(
                             &self.models,
                             &self.state.settings.selected_repo,
                         );
                         let (dot, txt, is_active_dot) = if self.busy {
-                            (palette::BRAND, self.status.clone(), true)
+                            (pal.brand, self.status.clone(), true)
                         } else if let Some(m) = self.loaded.as_deref() {
-                            (palette::CERAMIC_200, m.to_string(), true)
+                            (pal.warm_accent(), m.to_string(), true)
                         } else if let Some(m) = selected_model {
-                            (palette::CERAMIC_200, m.alias().to_string(), true)
+                            (pal.warm_accent(), m.alias().to_string(), true)
                         } else {
                             (
-                                palette::LINE_STRONG,
+                                pal.line_strong,
                                 lang.t("Select model", "Выбрать модель").to_string(),
                                 false,
                             )
                         };
                         let pill_resp = egui::Frame::new()
                             .fill(if self.top_model_picker_open {
-                                palette::SURFACE_2
+                                pal.surface_2
                             } else {
-                                palette::SURFACE_0
+                                pal.surface_0
                             })
                             .stroke(Stroke::new(
                                 1.0,
                                 if self.top_model_picker_open {
-                                    palette::BRAND
+                                    pal.brand
                                 } else {
-                                    palette::LINE
+                                    pal.line
                                 },
                             ))
                             .corner_radius(12)
@@ -713,9 +788,9 @@ impl Studio {
                                             egui::Label::new(
                                                 RichText::new(txt).size(12.0).color(
                                                     if is_active_dot || self.busy {
-                                                        palette::INK
+                                                        pal.ink
                                                     } else {
-                                                        palette::INK_MUTED
+                                                        pal.ink_muted
                                                     },
                                                 ),
                                             )
@@ -732,7 +807,7 @@ impl Studio {
                                                 c + egui::vec2(0.0, 1.5),
                                                 c + egui::vec2(3.0, -1.5),
                                             ],
-                                            Stroke::new(1.2, palette::INK_MUTED),
+                                            Stroke::new(1.2, pal.ink_muted),
                                         ));
                                     },
                                 );
@@ -763,8 +838,8 @@ impl Studio {
                             .width(360.0)
                             .frame(
                                 egui::Frame::popup(ui.style())
-                                    .fill(palette::SURFACE_1)
-                                    .stroke(Stroke::new(1.0, palette::LINE_STRONG))
+                                    .fill(pal.surface_1)
+                                    .stroke(Stroke::new(1.0, pal.line_strong))
                                     .corner_radius(12)
                                     .inner_margin(10),
                             )
@@ -788,19 +863,19 @@ impl Studio {
                                 format!("↓ {pct}% · {spd}")
                             };
                             let dl_pill = egui::Frame::new()
-                                .fill(palette::SURFACE_0)
-                                .stroke(Stroke::new(1.0, palette::BRAND))
+                                .fill(pal.surface_0)
+                                .stroke(Stroke::new(1.0, pal.brand))
                                 .corner_radius(12)
                                 .inner_margin(egui::Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        anim::pulse_dot(ui, palette::BRAND, true, true);
+                                        anim::pulse_dot(ui, pal.brand, true, true);
                                         ui.label(
                                             RichText::new(dl_txt)
                                                 .monospace()
                                                 .strong()
                                                 .size(11.5)
-                                                .color(palette::p().brand_text),
+                                                .color(pal.brand_text),
                                         );
                                     });
                                 })
@@ -820,18 +895,18 @@ impl Studio {
                         let control_live = self.live_canvas.seats.is_control_live();
                         let ws_active = self.tab == Tab::Workspace && !self.settings_open;
                         let ws_stroke = if control_live {
-                            palette::ERR
+                            pal.err
                         } else if ws_active {
-                            palette::BRAND
+                            pal.brand
                         } else {
-                            palette::LINE
+                            pal.line
                         };
                         let ws_dot = if control_live {
-                            palette::ERR
+                            pal.err
                         } else if ws_active {
-                            palette::BRAND
+                            pal.brand
                         } else {
-                            palette::CERAMIC_200
+                            pal.ceramic_200
                         };
                         let ws_label = if control_live {
                             format!(
@@ -843,9 +918,9 @@ impl Studio {
                         };
                         let ws_pill = egui::Frame::new()
                             .fill(if ws_active {
-                                palette::SURFACE_2
+                                pal.surface_2
                             } else {
-                                palette::SURFACE_0
+                                pal.surface_0
                             })
                             .stroke(Stroke::new(1.0, ws_stroke))
                             .corner_radius(12)
@@ -858,9 +933,9 @@ impl Studio {
                                             .size(11.5)
                                             .strong()
                                             .color(if control_live {
-                                                palette::ERR
+                                                pal.err
                                             } else {
-                                                palette::INK
+                                                pal.ink
                                             }),
                                     );
                                 });
@@ -880,6 +955,27 @@ impl Studio {
                             self.settings_open = false;
                         }
 
+                        // Архитектурная пилюля LOCAL-FIRST в тёплой керамической палитре KAIC
+                        if !self.state.settings.use_kaic && ui.available_width() > 210.0 {
+                            egui::Frame::new()
+                                .fill(pal.surface_0)
+                                .stroke(Stroke::new(1.0, pal.line))
+                                .corner_radius(10)
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        icons::dot(ui, pal.brand);
+                                        ui.label(
+                                            RichText::new("LOCAL-FIRST")
+                                                .monospace()
+                                                .strong()
+                                                .size(10.5)
+                                                .color(pal.warm_accent()),
+                                        );
+                                    });
+                                });
+                        }
+
                         if self.busy {
                             ui.spinner();
                         }
@@ -888,16 +984,17 @@ impl Studio {
             });
     }
     fn sidebar_content(&mut self, ui: &mut egui::Ui) {
-        let pal = palette::p();
+        let pal = palette::active(ui.ctx());
         let lang = self.lang();
         ui.set_max_width(222.0);
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         ui.horizontal(|ui| {
+            icons::wordmark(ui, 18.0);
             ui.label(
-                RichText::new("KAIC Studio")
-                    .strong()
-                    .size(15.5)
-                    .color(pal.ink),
+                RichText::new("Studio")
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.brand_text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 anim::keycap(ui, "Ctrl+B");
@@ -907,9 +1004,15 @@ impl Studio {
         if ui
             .add_enabled(
                 !self.busy,
-                egui::Button::new(lang.t("+  New chat", "+  Новый разговор"))
-                    .frame(false)
-                    .min_size(egui::vec2(ui.available_width(), 32.0)),
+                egui::Button::new(
+                    RichText::new(lang.t("+  New chat", "+  Новый разговор"))
+                        .strong()
+                        .color(pal.ink),
+                )
+                .fill(pal.surface_2)
+                .stroke(Stroke::new(1.0, pal.brand))
+                .corner_radius(8)
+                .min_size(egui::vec2(ui.available_width(), 32.0)),
             )
             .clicked()
         {
@@ -1275,6 +1378,11 @@ impl Studio {
 impl Studio {
     fn render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let desired_theme = palette::GuiTheme::from_code(&self.state.settings.gui_theme);
+        if palette::current_theme(&ctx) != desired_theme {
+            apply_theme_style(&ctx, desired_theme);
+        }
+        let pal = palette::active(&ctx);
         let cur_lang = self.lang();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("kaic-lang"), cur_lang));
         self.poll(&ctx);
@@ -1309,9 +1417,9 @@ impl Studio {
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(palette::SURFACE_1)
+                        .fill(pal.surface_1)
                         .inner_margin(egui::Margin::symmetric((14.0 * left_t) as i8, 14))
-                        .stroke(Stroke::new(1.0, palette::LINE)),
+                        .stroke(Stroke::new(1.0, pal.line)),
                 )
                 .show(ui, |ui| {
                     if left_t > 0.35 {
@@ -1328,9 +1436,9 @@ impl Studio {
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(palette::SURFACE_1)
+                        .fill(pal.surface_1)
                         .inner_margin(egui::Margin::symmetric((12.0 * right_t) as i8, 12))
-                        .stroke(Stroke::new(1.0, palette::LINE)),
+                        .stroke(Stroke::new(1.0, pal.line)),
                 )
                 .show(ui, |ui| {
                     if right_t > 0.35 {
@@ -1342,13 +1450,13 @@ impl Studio {
             egui::Panel::bottom("ошибка")
                 .frame(
                     egui::Frame::new()
-                        .fill(palette::SURFACE_2)
-                        .stroke(Stroke::new(1.0, palette::ERR))
+                        .fill(pal.surface_2)
+                        .stroke(Stroke::new(1.0, pal.err))
                         .inner_margin(10),
                 )
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(error).color(palette::INK));
+                        ui.label(RichText::new(error).color(pal.ink));
                         if ui.button(self.lang().t("Dismiss", "Скрыть")).clicked() {
                             self.error = None;
                         }
@@ -1356,7 +1464,7 @@ impl Studio {
                 });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette::SURFACE_0).inner_margin(12))
+            .frame(egui::Frame::new().fill(pal.surface_0).inner_margin(12))
             .show(ui, |ui| match self.tab {
                 _ if self.settings_open => self.settings_page(ui),
                 Tab::Chat => self.chat_ui(ui),
@@ -1388,10 +1496,11 @@ impl eframe::App for Studio {
         let _ = self.persist();
     }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        let pal = palette::for_theme(palette::GuiTheme::from_code(&self.state.settings.gui_theme));
         [
-            0x0B as f32 / 255.0,
-            0x0B as f32 / 255.0,
-            0x0C as f32 / 255.0,
+            pal.surface_0.r() as f32 / 255.0,
+            pal.surface_0.g() as f32 / 255.0,
+            pal.surface_0.b() as f32 / 255.0,
             1.0,
         ]
     }
@@ -1399,12 +1508,16 @@ impl eframe::App for Studio {
 
 /// 100% нативный Rust GUI на eframe / egui (без WebKitGTK / Electron / браузера).
 pub fn run(data: PathBuf) -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("KAIC Studio")
+        .with_app_id("kaic-studio")
+        .with_inner_size([1280.0, 860.0])
+        .with_min_inner_size([520.0, 460.0]);
+    if let Some(icon) = icons::app_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("KAIC Studio")
-            .with_app_id("kaic-studio")
-            .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([520.0, 460.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -1415,10 +1528,20 @@ pub fn run(data: PathBuf) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("Не удалось запустить нативное окно eframe: {e}"))
 }
 
-fn configure_style(ctx: &egui::Context) {
-    let pal = palette::p();
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
+pub(super) fn apply_theme_style(ctx: &egui::Context, theme: palette::GuiTheme) {
+    palette::set_current_theme(ctx, theme);
+    let pal = palette::for_theme(theme);
+    let egui_theme = if theme.is_light() {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    let mut style = (*ctx.style_of(egui_theme)).clone();
+    style.visuals = if theme.is_light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     style.visuals.override_text_color = Some(pal.ink);
     style.visuals.panel_fill = pal.surface_0;
     style.visuals.window_fill = pal.surface_1;
@@ -1462,8 +1585,8 @@ fn configure_style(ctx: &egui::Context) {
     style
         .text_styles
         .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
 }
 pub(super) fn merge_media_models(models: &mut Vec<Model>, dir: &std::path::Path) {
     for extra in
@@ -1492,50 +1615,6 @@ pub(super) fn rus_status(status: &str) -> &str {
         "running" => "выполняется",
         "queued" => "в очереди",
         _ => "состояние не распознано",
-    }
-}
-fn restore_state(data: &std::path::Path) -> (SavedState, PathBuf, Option<String>) {
-    let original = data.join("state.json");
-    if !original.exists() {
-        return (SavedState::default(), original, None);
-    }
-    match storage::load_json::<SavedState>(&original) {
-        Ok(s) => (s, original, None),
-        Err(e) => {
-            let mut candidates = std::fs::read_dir(data)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|f| {
-                    f.file_name()
-                        .to_string_lossy()
-                        .starts_with("state-recovery-")
-                        && f.path().extension().is_some_and(|x| x == "json")
-                })
-                .collect::<Vec<_>>();
-            candidates
-                .sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
-            for f in candidates {
-                if let Ok(state) = storage::load_json::<SavedState>(&f.path()) {
-                    return (
-                        state,
-                        f.path(),
-                        Some(format!(
-                            "{e:#}. Загружена последняя исправная резервная история; исходный state.json сохранён."
-                        )),
-                    );
-                }
-            }
-            let path = data.join(format!("state-recovery-{}.json", Uuid::new_v4()));
-            (
-                SavedState::default(),
-                path.clone(),
-                Some(format!(
-                    "{e:#}. Новые данные сохраняются отдельно: {}",
-                    path.display()
-                )),
-            )
-        }
     }
 }
 #[cfg(test)]
@@ -1703,12 +1782,12 @@ mod tests {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let path = dir.path().join("state.json");
         std::fs::write(&path, "{broken").unwrap();
-        let (mut s, recovery, warning) = restore_state(dir.path());
+        let (mut s, recovery, warning) = storage::restore_state(dir.path());
         assert!(warning.is_some());
         s.chats.push(Chat::new());
         s.chats[0].title = "Сохранённый разговор".into();
         storage::save_json(&recovery, &s).unwrap();
-        let (restored, new_path, _) = restore_state(dir.path());
+        let (restored, new_path, _) = storage::restore_state(dir.path());
         assert_eq!(new_path, recovery);
         assert_eq!(restored.chats[0].title, "Сохранённый разговор");
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
@@ -1892,5 +1971,42 @@ mod interaction_tests {
         assert_eq!(messages[1].content, "Частичный ответ");
         assert_eq!(messages[1].state, "предыдущая попытка");
         assert!(messages.last().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn bone_theme_and_official_svg_assets_render_across_views() {
+        let icon = icons::app_window_icon().expect("kaic-app-icon.svg rasterized");
+        assert_eq!(icon.width, icon.height);
+        assert!(icon.width >= 64);
+
+        let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Studio::from_context(&ctx, d.path().to_path_buf());
+        assert_eq!(palette::active(&ctx).surface_0, palette::p().surface_0);
+
+        app.state.settings.gui_theme = "bone".into();
+        for (tab, settings_open) in [
+            (Tab::Chat, false),
+            (Tab::Models, false),
+            (Tab::Workspace, false),
+            (Tab::Chat, true),
+        ] {
+            app.tab = tab;
+            app.settings_open = settings_open;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 860.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.render(ui),
+            );
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
+        assert_eq!(palette::active(&ctx).surface_0, palette::bone().surface_0);
+        assert!(palette::active(&ctx).surface_0 != palette::p().surface_0);
     }
 }

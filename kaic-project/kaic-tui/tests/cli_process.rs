@@ -132,6 +132,9 @@ impl Server {
                 };
                 let body = match (request.method.as_str(), request.path.as_str()) {
                     ("GET", "/tasks") => json!([task_with_recovery(waiting, recovery)]),
+                    ("GET", "/task-summaries") => json!({
+                        "tasks": [task_with_recovery(waiting, recovery)], "next": null
+                    }),
                     ("GET", "/models") => json!([]),
                     ("GET", "/local-models") => local_models.clone(),
                     ("GET", "/backend") => json!({
@@ -445,7 +448,9 @@ fn piped_approval_commands_never_authorize_a_tool_even_with_valid_pending_reques
     assert!(!combined(&output).contains(TOKEN));
     let requests = server.finish();
     assert!(
-        requests.iter().any(|request| request.path == "/tasks"),
+        requests
+            .iter()
+            .any(|request| request.path == "/task-summaries"),
         "макет задачи действительно запрошен"
     );
     assert!(

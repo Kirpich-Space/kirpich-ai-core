@@ -6,8 +6,8 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 impl Studio {
     pub(super) fn chat_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
+        let pal = palette::active(ui.ctx());
         if self.state.chats[self.active].messages.is_empty() {
-            let pal = palette::p();
             let active_model =
                 catalog::resolve_selection(&self.models, &self.state.settings.selected_repo)
                     .cloned();
@@ -70,49 +70,92 @@ impl Studio {
             } else {
                 72.0
             };
+            let compact = avail_h < 600.0 || avail_w < 680.0;
             let ctx_clone = ui.ctx().clone();
             let kich_tex = self.ensure_kich_texture(&ctx_clone);
 
-            ui.add_space(((avail_h - (kich_px + 236.0)) * 0.35).max(8.0));
+            ui.add_space(((avail_h - (kich_px + 296.0)) * 0.28).max(4.0));
             let mut prompt_click: Option<&'static str> = None;
+            let agent_enabled = self.state.chats[self.active].options.agent_enabled;
+            let use_kaic_remote = self.state.settings.use_kaic;
             centered(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    if let Some(tid) = kich_tex {
-                        let resp = ui.add(
-                            egui::Image::new((tid, egui::vec2(kich_px, kich_px)))
-                                .corner_radius(8)
-                                .sense(egui::Sense::hover()),
-                        );
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Image,
-                                true,
-                                "Кич — маскот KAIC и Kirpich MIND, монитор с символом >_",
-                            )
+                    // Канонический пьедестал для Кича (`Desige/kich/Kich.png`, ONLY in empty GUI state)
+                    egui::Frame::new()
+                        .fill(pal.surface_1)
+                        .stroke(Stroke::new(1.0, pal.line))
+                        .corner_radius(12)
+                        .inner_margin(if compact { 6 } else { 8 })
+                        .show(ui, |ui| {
+                            if let Some(tid) = kich_tex {
+                                let resp = ui.add(
+                                    egui::Image::new((tid, egui::vec2(kich_px, kich_px)))
+                                        .corner_radius(8)
+                                        .sense(egui::Sense::hover()),
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Image,
+                                        true,
+                                        "Кич — маскот KAIC и Kirpich MIND, монитор с символом >_",
+                                    )
+                                });
+                            } else {
+                                anim::animated_mark(ui, 56.0, self.busy);
+                            }
                         });
-                    } else {
-                        anim::animated_mark(ui, 56.0, self.busy);
-                    }
-                    ui.add_space(10.0);
+                    ui.add_space(if compact { 6.0 } else { 8.0 });
                     ui.label(
                         RichText::new(hero_title)
                             .strong()
-                            .size(20.0)
+                            .size(if compact { 18.0 } else { 20.0 })
                             .color(pal.ink),
                     );
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(hero_meta)
                             .monospace()
-                            .size(12.0)
+                            .size(11.5)
                             .color(pal.ink_muted),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
+                    // Архитектурные пилюли из `Desige/kaic-architecture.svg`
+                    let arch_row_w = ui.available_width();
+                    let arch_est = if agent_enabled { 336.0 } else { 204.0 };
+                    let arch_pad = ((arch_row_w - arch_est) * 0.5).max(0.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if arch_pad > 4.0 {
+                            ui.add_space(arch_pad);
+                        }
+                        if !use_kaic_remote {
+                            arch_badge(
+                                ui,
+                                pal,
+                                Some(pal.brand),
+                                pal.line,
+                                "LOCAL-FIRST",
+                                pal.warm_accent(),
+                            );
+                        }
+                        arch_badge(ui, pal, None, pal.brand_text, "PURE RUST", pal.brand_text);
+                        if agent_enabled {
+                            arch_badge(
+                                ui,
+                                pal,
+                                Some(pal.ok),
+                                pal.ok,
+                                "O_NOFOLLOW · SHA-256",
+                                pal.ok,
+                            );
+                        }
+                    });
+                    ui.add_space(if compact { 6.0 } else { 8.0 });
                     let row_w = ui.available_width();
                     let est_w = if lang == super::i18n::Lang::En {
-                        364.0
+                        396.0
                     } else {
-                        404.0
+                        436.0
                     };
                     let pad = ((row_w - est_w) * 0.5).max(0.0);
                     ui.horizontal_wrapped(|ui| {
@@ -188,20 +231,34 @@ impl Studio {
                                 ),
                             ],
                         };
-                        for (label, prompt) in hints {
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(12.0).color(pal.ink_muted),
-                            )
-                            .fill(pal.surface_1)
-                            .stroke(Stroke::new(1.0, pal.line))
-                            .corner_radius(12);
+                        let dot_colors = [pal.brand, pal.warm_accent(), pal.warn, pal.brand_text];
+                        for (idx, (label, prompt)) in hints.into_iter().enumerate() {
+                            let dot_c = dot_colors[idx % dot_colors.len()];
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                "● ",
+                                0.0,
+                                egui::TextFormat::simple(egui::FontId::proportional(10.0), dot_c),
+                            );
+                            job.append(
+                                label,
+                                0.0,
+                                egui::TextFormat::simple(
+                                    egui::FontId::proportional(12.0),
+                                    pal.ink_muted,
+                                ),
+                            );
+                            let btn = egui::Button::new(job)
+                                .fill(pal.surface_1)
+                                .stroke(Stroke::new(1.0, pal.line))
+                                .corner_radius(10);
                             if ui.add_enabled(!self.busy, btn).clicked() {
                                 prompt_click = Some(prompt);
                             }
                         }
                     });
                 });
-                ui.add_space(20.0);
+                ui.add_space(if compact { 12.0 } else { 14.0 });
                 self.composer_ui(ui);
             });
             if let Some(p) = prompt_click {
@@ -218,7 +275,7 @@ impl Studio {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette::SURFACE_0)
+                    .fill(pal.surface_0)
                     .inner_margin(egui::Margin::symmetric(0, 12)),
             )
             .show(ui, |ui| centered(ui, |ui| self.composer_ui(ui)));
@@ -289,8 +346,8 @@ impl Studio {
                                                     .as_deref()
                                                     .unwrap_or(gm.path.as_path());
                                                 egui::Frame::new()
-                                                    .fill(palette::SURFACE_2)
-                                                    .stroke(Stroke::new(1.0, palette::LINE))
+                                                    .fill(pal.surface_2)
+                                                    .stroke(Stroke::new(1.0, pal.line))
                                                     .corner_radius(12)
                                                     .inner_margin(6)
                                                     .show(ui, |ui| {
@@ -336,8 +393,8 @@ impl Studio {
                                             }
                                             if !m.content.is_empty() {
                                                 egui::Frame::new()
-                                                    .fill(palette::SURFACE_2)
-                                                    .stroke(Stroke::new(1.0, palette::LINE))
+                                                    .fill(pal.surface_2)
+                                                    .stroke(Stroke::new(1.0, pal.line))
                                                     .corner_radius(16)
                                                     .inner_margin(egui::Margin::symmetric(14, 8))
                                                     .show(ui, |ui| {
@@ -411,7 +468,6 @@ impl Studio {
                                     });
                                 }
                             } else if !m.media.is_empty() {
-                                let pal = palette::p();
                                 for gm in &m.media {
                                     let thumb =
                                         gm.preview_path.as_deref().unwrap_or(gm.path.as_path());
@@ -554,8 +610,8 @@ impl Studio {
                             if let Some(error) = &m.error {
                                 ui.add_space(8.0);
                                 egui::Frame::new()
-                                    .fill(palette::SURFACE_1)
-                                    .stroke(Stroke::new(1.0, palette::ERR))
+                                    .fill(pal.surface_1)
+                                    .stroke(Stroke::new(1.0, pal.err))
                                     .inner_margin(12)
                                     .corner_radius(8)
                                     .show(ui, |ui| {
@@ -620,7 +676,7 @@ impl Studio {
     }
     fn composer_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
-        let pal = palette::p();
+        let pal = palette::active(ui.ctx());
         let mut send = false;
         let ctx_clone = ui.ctx().clone();
 
@@ -828,9 +884,9 @@ impl Studio {
         } else {
             0.0
         };
-        let border_color = anim::lerp_color(palette::LINE, palette::LINE_STRONG, focus_t);
+        let border_color = anim::lerp_color(pal.line, pal.line_strong, focus_t);
         egui::Frame::new()
-            .fill(palette::SURFACE_1)
+            .fill(pal.surface_1)
             .stroke(Stroke::new(1.0, border_color))
             .corner_radius(14)
             .inner_margin(egui::Margin {
@@ -972,7 +1028,7 @@ impl Studio {
                         ui.label(
                             RichText::new(lang.t("send", "отправить"))
                                 .size(11.0)
-                                .color(palette::p().ink_muted),
+                                .color(pal.ink_muted),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1025,45 +1081,87 @@ impl Studio {
             });
         if self.state.chats[self.active].options.agent_enabled && !self.state.settings.use_kaic {
             let opts = &self.state.chats[self.active].options;
-            let origin = match opts.provider.execution_origin() {
-                crate::agent::ExecutionOrigin::KaicNativeAgent => "native",
-                crate::agent::ExecutionOrigin::ExternallyManagedCli => "CLI",
+            let is_native = matches!(
+                opts.provider.execution_origin(),
+                crate::agent::ExecutionOrigin::KaicNativeAgent
+            );
+            let is_local = matches!(
+                opts.provider,
+                crate::agent::ProviderKind::LocalLlama | crate::agent::ProviderKind::OllamaLocal
+            );
+            let prov_col = if is_local {
+                pal.warm_accent()
+            } else {
+                pal.ink_muted
             };
-            let prov = opts.provider.label_en();
-            ui.add_space(4.0);
+            let prov_label = format!(
+                "{} · {}",
+                if is_native { "native" } else { "CLI" },
+                opts.provider.short_label()
+            );
+            let files_label = format!(
+                "{}: {}",
+                lang.t("Axis 1", "Ось 1"),
+                match opts.agent_policy {
+                    crate::agent::AgentPolicy::ReadOnly => lang.t("read-only", "чтение"),
+                    crate::agent::AgentPolicy::ApprovalRequired => lang.t("approval", "подтвержд."),
+                    crate::agent::AgentPolicy::WorkspaceWrite => lang.t("write", "запись"),
+                    crate::agent::AgentPolicy::FullAccess => lang.t("full-access", "без огран."),
+                }
+            );
+            let exec_label = format!(
+                "{}: {}",
+                lang.t("Axis 2", "Ось 2"),
+                match opts.exec_policy {
+                    crate::agent::ExecPolicy::Disabled => lang.t("exec off", "код выкл."),
+                    crate::agent::ExecPolicy::SafeInspectOnly => lang.t("inspect", "проверки"),
+                    crate::agent::ExecPolicy::ConfirmUserCode => lang.t("confirm", "код: запрос"),
+                    crate::agent::ExecPolicy::AllowWorkspaceBuilds => lang.t("builds", "сборки"),
+                    crate::agent::ExecPolicy::Unrestricted => lang.t("unrestricted", "без огран."),
+                }
+            );
+            let (ws_label, ws_col) = if opts.workspace_path.trim().is_empty() {
+                (
+                    format!("⌂ {}", lang.t("no workspace", "нет каталога")),
+                    pal.err,
+                )
+            } else {
+                let tail = std::path::Path::new(opts.workspace_path.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(opts.workspace_path.trim());
+                (format!("⌂ {tail}"), pal.ink_muted)
+            };
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: [{}] {} · files:{} · exec:{} · dyn:{} · {}",
-                        lang.t("Agent", "Агент"),
-                        origin,
-                        prov,
-                        opts.agent_policy.label_en(),
-                        opts.exec_policy.label_en(),
-                        if opts.dynamic_interaction_enabled {
-                            "on"
-                        } else {
-                            "off"
-                        },
-                        if opts.workspace_path.trim().is_empty() {
-                            lang.t("no workspace", "workspace не задан")
-                        } else {
-                            opts.workspace_path.trim()
-                        }
-                    ))
-                    .monospace()
-                    .size(10.5)
-                    .color(pal.ink_muted),
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                arch_badge(ui, pal, Some(prov_col), prov_col, &prov_label, prov_col);
+                arch_badge(
+                    ui,
+                    pal,
+                    Some(pal.brand_text),
+                    pal.line,
+                    &files_label,
+                    pal.ink,
                 );
+                arch_badge(ui, pal, Some(pal.warn), pal.line, &exec_label, pal.ink);
+                if opts.dynamic_interaction_enabled {
+                    arch_badge(
+                        ui,
+                        pal,
+                        Some(pal.err),
+                        pal.err,
+                        lang.t("LIVE SEATS ON", "ДИНАМИЧЕСКИЙ РЕЖИМ"),
+                        pal.err,
+                    );
+                }
+                arch_badge(ui, pal, None, pal.line, &ws_label, ws_col);
             });
         }
         if self.busy {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(&self.status)
-                    .small()
-                    .color(palette::INK_MUTED),
-            );
+            ui.label(RichText::new(&self.status).small().color(pal.ink_muted));
         }
         if send
             && !self.busy
@@ -1073,7 +1171,7 @@ impl Studio {
         }
     }
     fn composer_model_picker(&mut self, ui: &mut egui::Ui) {
-        let pal = palette::p();
+        let pal = palette::active(ui.ctx());
         let lang = self.lang();
         let selected_model =
             catalog::resolve_selection(&self.models, &self.state.settings.selected_repo);
@@ -1163,7 +1261,7 @@ impl Studio {
         ui: &mut egui::Ui,
         just_opened: bool,
     ) -> Option<String> {
-        let pal = palette::p();
+        let pal = palette::active(ui.ctx());
         let lang = self.lang();
         let mut choose = None;
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -1257,13 +1355,51 @@ impl Studio {
             }
         }
 
+        let mut cli_entries: Vec<(
+            crate::agent::ProviderKind,
+            &'static str,
+            String,
+            String,
+            String,
+        )> = Vec::new();
+        if matches!(
+            kind_filter,
+            super::models::LocalKindFilter::All | super::models::LocalKindFilter::Text
+        ) {
+            for (prov, badge) in [
+                (crate::agent::ProviderKind::CodexCli, "Codex · Plus"),
+                (crate::agent::ProviderKind::ClaudeCli, "Claude Code"),
+                (crate::agent::ProviderKind::AgyCli, "Antigravity"),
+            ] {
+                let avail = self
+                    .provider_caps
+                    .iter()
+                    .find(|c| c.provider == prov)
+                    .map(|c| c.available)
+                    .unwrap_or_else(|| crate::agent::find_in_path(prov.short_label()).is_some());
+                if !avail {
+                    continue;
+                }
+                for (id, title, desc) in crate::agent::cli_models_for_provider(prov) {
+                    if q.is_empty()
+                        || format!("{title} {id} {badge} {desc}")
+                            .to_lowercase()
+                            .contains(&q)
+                    {
+                        cli_entries.push((prov, badge, id, title, desc));
+                    }
+                }
+            }
+        }
+        let mut cli_choose: Option<(crate::agent::ProviderKind, String)> = None;
+
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("popup-models-scroll")
             .max_height(300.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if filtered_indices.is_empty() {
+                if filtered_indices.is_empty() && cli_entries.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(lang.t("No models found", "Модели не найдены"))
@@ -1389,7 +1525,94 @@ impl Studio {
                         ui.close();
                     }
                 }
+
+                if !cli_entries.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Connected CLI Subscriptions (Codex · Claude · Agy)",
+                            "Подключённые подписки (Codex · Claude · Agy)",
+                        ))
+                        .size(11.0)
+                        .color(pal.ink_muted),
+                    );
+                    ui.add_space(2.0);
+                    let active_opts = &self.state.chats[self.active].options;
+                    for (prov, badge, model_id, title, desc) in &cli_entries {
+                        let is_active = active_opts.agent_enabled
+                            && active_opts.provider == *prov
+                            && crate::agent::normalize_cli_model_arg(
+                                *prov,
+                                &active_opts.provider_model,
+                            ) == crate::agent::normalize_cli_model_arg(*prov, model_id);
+                        let resp = egui::Frame::new()
+                            .fill(if is_active {
+                                pal.surface_2
+                            } else {
+                                pal.surface_0
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active { pal.brand } else { pal.line },
+                            ))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 8,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title).strong().size(12.5).color(pal.ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            super::models::draw_badge(
+                                                ui,
+                                                badge,
+                                                pal.ink,
+                                                pal.surface_1,
+                                                pal.line,
+                                            );
+                                            if is_active {
+                                                icons::dot(ui, pal.brand);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(RichText::new(desc).size(11.0).color(pal.ink_muted));
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() && !self.busy {
+                            cli_choose = Some((*prov, model_id.clone()));
+                            ui.close();
+                        }
+                    }
+                }
             });
+        if let Some((prov, model_id)) = cli_choose {
+            if let Some(chat) = self.state.chats.get_mut(self.active) {
+                chat.options.agent_enabled = true;
+                chat.options.provider = prov;
+                chat.options.provider_model = model_id;
+                chat.options.external_provider_consent = true;
+                if chat.options.workspace_path.trim().is_empty()
+                    && let Ok(cwd) = std::env::current_dir()
+                {
+                    chat.options.workspace_path = cwd.display().to_string();
+                }
+            }
+            self.close_model_picker();
+            self.mark_dirty();
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if ui
@@ -1587,8 +1810,11 @@ impl Studio {
                         policy: chat_options.agent_policy,
                         task: last_prompt,
                         external_consent: chat_options.external_provider_consent,
-                        model: (!chat_options.provider_model.trim().is_empty())
-                            .then(|| chat_options.provider_model.trim().to_string()),
+                        dynamic_interaction: chat_options.dynamic_interaction_enabled,
+                        model: crate::agent::normalize_cli_model_arg(
+                            chat_options.provider,
+                            &chat_options.provider_model,
+                        ),
                     });
                 }
                 crate::agent::ProviderKind::OllamaLocal
@@ -1623,7 +1849,7 @@ impl Studio {
                     let model = if chat_options.provider_model.trim().is_empty() {
                         match chat_options.provider {
                             crate::agent::ProviderKind::AnthropicApi => {
-                                "claude-sonnet-4-5".to_string()
+                                "claude-sonnet-5-5".to_string()
                             }
                             _ => anyhow::bail!(
                                 "Укажите имя модели провайдера ({}) в правой панели",
@@ -1664,6 +1890,7 @@ impl Studio {
                         chat: id,
                         model: selected_model,
                         context: requested_ctx,
+                        device: self.state.settings.compute_device,
                         workspace,
                         policy: chat_options.agent_policy,
                         exec_policy: chat_options.exec_policy,
@@ -1733,6 +1960,7 @@ impl Studio {
             chat: id,
             model,
             context: requested_ctx,
+            device: self.state.settings.compute_device,
             messages,
             max_tokens: self.state.settings.max_tokens,
         })
@@ -1802,8 +2030,32 @@ pub(super) fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+fn arch_badge(
+    ui: &mut egui::Ui,
+    pal: &palette::KaicPalette,
+    dot_color: Option<Color32>,
+    border_color: Color32,
+    text: &str,
+    text_color: Color32,
+) {
+    egui::Frame::new()
+        .fill(pal.surface_1)
+        .stroke(Stroke::new(1.0, border_color))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(dc) = dot_color {
+                    icons::dot(ui, dc);
+                }
+                ui.label(RichText::new(text).monospace().size(10.5).color(text_color));
+            });
+        });
+}
+
 fn render_agent_activity(ui: &mut egui::Ui, index: usize, m: &Message, lang: super::i18n::Lang) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     egui::Frame::new()
         .fill(pal.surface_1)
         .stroke(Stroke::new(1.0, pal.line))
@@ -1999,9 +2251,9 @@ fn render_agent_activity(ui: &mut egui::Ui, index: usize, m: &Message, lang: sup
                         );
                         for (st_idx, st) in m.subtasks.iter().enumerate() {
                             let accent = if st_idx % 2 == 0 {
-                                pal.local
+                                pal.warm_accent()
                             } else {
-                                pal.agent_3
+                                pal.warn
                             };
                             let (ver_tag, ver_col) = if st.verified {
                                 (lang.t("verified", "подтверждено"), pal.ok)

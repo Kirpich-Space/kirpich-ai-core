@@ -675,10 +675,16 @@ pub struct OsInputBackendCapabilities {
 
 /// Честная проверка доступности подсистем курсоров и виртуальных клавиатур на хосте.
 pub fn probe_os_input_backends() -> Vec<OsInputBackendCapabilities> {
-    let uinput_writable = unsafe {
-        let p = c"/dev/uinput";
-        libc::access(p.as_ptr(), libc::W_OK) == 0
-    };
+    let uinput_writable = super::uinput_linux::is_uinput_writable();
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let has_tmux = std::process::Command::new("tmux")
+        .arg("-V")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
     vec![
         OsInputBackendCapabilities {
             id: "internal_workspace_seats".into(),
@@ -692,16 +698,29 @@ pub fn probe_os_input_backends() -> Vec<OsInputBackendCapabilities> {
         },
         OsInputBackendCapabilities {
             id: "linux_uinput".into(),
-            label: "Linux /dev/uinput (виртуальные устройства ОС)".into(),
-            status: FeatureStatus::Unavailable,
-            multi_pointer: false,
-            multi_keyboard: false,
-            linux_status: FeatureStatus::Unavailable,
+            label: "Linux /dev/uinput (виртуальная мышь и клавиатура ОС)".into(),
+            status: if uinput_writable {
+                FeatureStatus::Tested
+            } else {
+                FeatureStatus::Unavailable
+            },
+            multi_pointer: uinput_writable,
+            multi_keyboard: uinput_writable,
+            linux_status: if uinput_writable {
+                FeatureStatus::Tested
+            } else {
+                FeatureStatus::Unavailable
+            },
             freebsd_status: FeatureStatus::Unavailable,
             notes: if uinput_writable {
-                "/dev/uinput доступен на запись, но системный драйвер инъекции ввода намеренно не включён без отдельного протокола подтверждения и изоляции.".into()
+                format!(
+                    "/dev/uinput доступен на запись (Artix/Linux evdev, {}{}{}); при включённом динамическом режиме агент управляет реальным курсором и клавиатурой через инструмент os_input (Esc мгновенно уничтожает устройство).",
+                    if has_wayland { "Wayland" } else if has_x11 { "X11" } else { "TTY" },
+                    if desktop.is_empty() { "" } else { " / " },
+                    desktop
+                )
             } else {
-                "/dev/uinput недоступен на запись текущему пользователю; системная инъекция ввода не включена.".into()
+                "/dev/uinput недоступен на запись текущему пользователю; добавьте права группе input/uinput для системного управления курсором и клавиатурой.".into()
             },
         },
         OsInputBackendCapabilities {
@@ -732,7 +751,11 @@ pub fn probe_os_input_backends() -> Vec<OsInputBackendCapabilities> {
             multi_keyboard: false,
             linux_status: FeatureStatus::Unavailable,
             freebsd_status: FeatureStatus::Unavailable,
-            notes: "Планируемая архитектура для TTY-среды: выделенные PTY агентов через фоновый управляющий канал в пользовательских панелях tmux (пока не подключено).".into(),
+            notes: if has_tmux {
+                "Бинарник tmux найден в системе; подключение выделенных управляемых панелей (`tmux -CC`) запланировано.".into()
+            } else {
+                "Планируемая архитектура для TTY-среды: tmux не найден в PATH.".into()
+            },
         },
         OsInputBackendCapabilities {
             id: "freebsd_platform_input".into(),

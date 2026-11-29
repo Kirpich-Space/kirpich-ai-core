@@ -11,29 +11,88 @@ pub enum ToolDialect {
     HermesTag,
     LlamaJson,
     MistralBracket,
+    DeepSeekTag,
+    KimiTag,
+    GrokXml,
+    GeminiCall,
+    GlmTag,
+    ClaudeXml,
+    KlinkerKtp1,
 }
 
 /// Определяет предпочтительный диалект tool calling по имени модели.
 pub fn detect_dialect(model_name: &str) -> ToolDialect {
     let m = model_name.to_ascii_lowercase();
-    if m.contains("qwen") {
+    if m.contains("klinker") || m.contains("klnker") || m.contains("kirpich-space") {
+        ToolDialect::KlinkerKtp1
+    } else if m.contains("deepseek") {
+        ToolDialect::DeepSeekTag
+    } else if m.contains("kimi") || m.contains("moonshot") {
+        ToolDialect::KimiTag
+    } else if m.contains("grok") || m.contains("xai") {
+        ToolDialect::GrokXml
+    } else if m.contains("gemini") || m.contains("gemma") {
+        ToolDialect::GeminiCall
+    } else if m.contains("glm") {
+        ToolDialect::GlmTag
+    } else if m.contains("claude")
+        || m.contains("opus")
+        || m.contains("sonnet")
+        || m.contains("haiku")
+        || m.contains("fable")
+    {
+        ToolDialect::ClaudeXml
+    } else if m.contains("qwen") || m.contains("qwq") {
         ToolDialect::QwenXml
     } else if m.contains("hermes") {
         ToolDialect::HermesTag
-    } else if m.contains("mistral") || m.contains("ministral") || m.contains("devstral") {
-        ToolDialect::MistralBracket
-    } else if m.contains("llama")
-        || m.contains("granite")
-        || m.contains("gemma")
-        || m.contains("glm")
+    } else if m.contains("mistral")
+        || m.contains("ministral")
+        || m.contains("devstral")
+        || m.contains("codestral")
+        || m.contains("mixtral")
     {
+        ToolDialect::MistralBracket
+    } else if m.contains("llama") || m.contains("granite") || m.contains("ibm") {
         ToolDialect::LlamaJson
     } else {
         ToolDialect::Auto
     }
 }
 
-/// Извлекает вызовы инструментов из текстового ответа локальных моделей, когда сервер
+/// Удаляет блоки размышлений (`<think>...</think>`, `<thought>...</thought>`,
+/// `<|thought|>...<|/thought|>`, Klinker `<|thought_start|>...<|thought_end|>`, `<|plan|>...<|/plan|>`)
+/// и сфабрикованные моделью `<|tool_result|>...<|/tool_result|>` перед разбором вызовов инструментов.
+pub fn strip_reasoning_blocks(text: &str) -> String {
+    let mut current = text.to_string();
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+        ("<|thought_start|>", "<|thought_end|>"),
+        ("<|plan|>", "<|/plan|>"),
+        ("<|tool_result|>", "<|/tool_result|>"),
+    ] {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(s) = rest.find(open) {
+            out.push_str(&rest[..s]);
+            let after_open = &rest[s + open.len()..];
+            if let Some(e) = after_open.find(close) {
+                rest = &after_open[e + close.len()..];
+            } else {
+                // Незакрытый блок мыслей в хвосте ответа — отбрасываем его целиком
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        current = out;
+    }
+    current
+}
+
+/// Извлекает вызовы инструментов из текстового ответа моделей, когда сервер
 /// не вернул нативный OpenAI `tool_calls`. Исполняются ТОЛЬКО имена из `allowed_tools`;
 /// произвольный текст никогда не трактуется как инструмент.
 pub fn extract_fallback_tool_calls(
@@ -44,21 +103,81 @@ pub fn extract_fallback_tool_calls(
     if text.trim().is_empty() || allowed_tools.is_empty() {
         return Vec::new();
     }
+    let cleaned = strip_reasoning_blocks(text);
+    let text = cleaned.as_str();
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
     let dialect = detect_dialect(model_name);
     let mut out = Vec::new();
 
-    // 1. Qwen / Hermes: <tool_call>...</tool_call>
-    if matches!(
-        dialect,
-        ToolDialect::Auto | ToolDialect::QwenXml | ToolDialect::HermesTag | ToolDialect::LlamaJson
-    ) {
-        extract_xml_tool_calls(text, allowed_tools, &mut out);
+    // 0. Klinker KTP-1: <|tool_call|>{"call_id":...,"name":...,"arguments":{...}}<|/tool_call|>
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::KlinkerKtp1) {
+        extract_ktp1_calls(text, allowed_tools, &mut out);
         if !out.is_empty() {
             return out;
         }
     }
 
-    // 2. Mistral: [TOOL_CALLS] [...] или [TOOL_CALLS]name{...}
+    // 1. DeepSeek: <｜tool▁call▁begin｜>function<｜tool▁sep｜>name\n```json\n{...}\n```<｜tool▁call▁end｜>
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::DeepSeekTag) {
+        extract_deepseek_calls(text, allowed_tools, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 2. Kimi / Moonshot K2: <|tool_call_begin|>functions.name:0<|tool_call_argument_begin|>{...}<|tool_call_end|>
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::KimiTag) {
+        extract_kimi_calls(text, allowed_tools, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 3. Grok / xAI: <xai:function_call name="..."><xai:parameter name="...">...</xai:parameter></xai:function_call>
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::GrokXml) {
+        extract_xml_param_calls(
+            text,
+            "<xai:function_call",
+            "</xai:function_call>",
+            "<xai:parameter",
+            "</xai:parameter>",
+            "grok",
+            allowed_tools,
+            &mut out,
+        );
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 4. Claude / Anthropic XML fallback: <invoke name="..."><parameter name="...">...</parameter></invoke>
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::ClaudeXml) {
+        extract_xml_param_calls(
+            text,
+            "<invoke",
+            "</invoke>",
+            "<parameter",
+            "</parameter>",
+            "claude_xml",
+            allowed_tools,
+            &mut out,
+        );
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 5. Универсальный протокол харнеса KAIC + Qwen / Hermes / GLM: <tool_call>...</tool_call>
+    // Поддерживается для ВСЕХ семейств моделей (включая Gemini, Claude, GPT, Grok, Kimi, Mistral),
+    // т.к. KAIC в prompt-режиме и через CliModelBackend просит модель использовать <tool_call>.
+    extract_xml_tool_calls(text, allowed_tools, &mut out);
+    if !out.is_empty() {
+        return out;
+    }
+
+    // 6. Mistral: [TOOL_CALLS] [...] или [TOOL_CALLS]name[ARGS]{...}
     if matches!(
         dialect,
         ToolDialect::Auto | ToolDialect::MistralBracket | ToolDialect::LlamaJson
@@ -69,7 +188,7 @@ pub fn extract_fallback_tool_calls(
         }
     }
 
-    // 3. Llama / Granite: <function=name>{...}</function>
+    // 7. Llama / Granite: <function=name>{...}</function>
     if matches!(dialect, ToolDialect::Auto | ToolDialect::LlamaJson) {
         extract_llama_function_tags(text, allowed_tools, &mut out);
         if !out.is_empty() {
@@ -77,7 +196,15 @@ pub fn extract_fallback_tool_calls(
         }
     }
 
-    // 4. Явный ```json ... ``` блок или целиком JSON-объект ответа { "name": "...", "arguments": {...} }
+    // 8. Gemini / Gemma: call:name{...}
+    if matches!(dialect, ToolDialect::Auto | ToolDialect::GeminiCall) {
+        extract_gemini_call_syntax(text, allowed_tools, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 9. Явный ```json ... ``` блок или целиком JSON-объект ответа { "name": "...", "arguments": {...} }
     extract_fenced_or_whole_json(text, allowed_tools, &mut out);
     out
 }
@@ -109,13 +236,39 @@ fn push_if_allowed(val: &Value, allowed_tools: &[&str], out: &mut Vec<ToolCall>)
     let idx = out.len();
     out.push(ToolCall {
         id: obj
-            .get("id")
+            .get("call_id")
+            .or_else(|| obj.get("id"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| format!("fallback_call_{idx}")),
         name: trimmed_name.to_string(),
         arguments,
     });
+}
+
+/// Извлекает пакетные вызовы Klinker Tool Protocol v1 (`KTP-1`):
+/// `<|tool_call|>{"call_id":"t1_c1","name":"read_file","arguments":{"path":"main.rs"},"requires_human_approval":false}<|/tool_call|>`.
+fn extract_ktp1_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
+    let open = "<|tool_call|>";
+    let close = "<|/tool_call|>";
+    let mut rest = text;
+    while let Some(start) = rest.find(open) {
+        let after_start = &rest[start + open.len()..];
+        let Some(end) = after_start.find(close) else {
+            break;
+        };
+        let inner = after_start[..end].trim();
+        rest = &after_start[end + close.len()..];
+        if let Ok(v) = parse_relaxed_json_value(inner) {
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    push_if_allowed(item, allowed_tools, out);
+                }
+            } else {
+                push_if_allowed(&v, allowed_tools, out);
+            }
+        }
+    }
 }
 
 fn extract_xml_tool_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
@@ -135,8 +288,316 @@ fn extract_xml_tool_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<Tool
             } else {
                 push_if_allowed(&v, allowed_tools, out);
             }
+            continue;
+        }
+        // Формат GLM-4: <tool_call>read_file\n<arg_key>path</arg_key><arg_value>src/lib.rs</arg_value></tool_call>
+        if inner.contains("<arg_key>") {
+            let name = inner.split('<').next().map(str::trim).unwrap_or("");
+            if allowed_tools.contains(&name) {
+                let mut args_map = Map::new();
+                let mut scan = inner;
+                while let Some(ks) = scan.find("<arg_key>") {
+                    let after_k = &scan[ks + "<arg_key>".len()..];
+                    let Some(ke) = after_k.find("</arg_key>") else {
+                        break;
+                    };
+                    let key = after_k[..ke].trim();
+                    let after_ke = &after_k[ke + "</arg_key>".len()..];
+                    let Some(vs) = after_ke.find("<arg_value>") else {
+                        break;
+                    };
+                    let after_v = &after_ke[vs + "<arg_value>".len()..];
+                    let Some(ve) = after_v.find("</arg_value>") else {
+                        break;
+                    };
+                    let val_raw = after_v[..ve].trim();
+                    let val = serde_json::from_str::<Value>(val_raw)
+                        .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+                    if !key.is_empty() {
+                        args_map.insert(key.to_string(), val);
+                    }
+                    scan = &after_v[ve + "</arg_value>".len()..];
+                }
+                let idx = out.len();
+                out.push(ToolCall {
+                    id: format!("glm_call_{idx}"),
+                    name: name.to_string(),
+                    arguments: Value::Object(args_map).to_string(),
+                });
+            }
         }
     }
+}
+
+fn extract_deepseek_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
+    for (begin_tok, sep_tok, end_tok) in [
+        (
+            "<｜tool▁call▁begin｜>",
+            "<｜tool▁sep｜>",
+            "<｜tool▁call▁end｜>",
+        ),
+        ("<|tool_call_begin|>", "<|tool_sep|>", "<|tool_call_end|>"),
+    ] {
+        let mut rest = text;
+        while let Some(s) = rest.find(begin_tok) {
+            let after = &rest[s + begin_tok.len()..];
+            let Some(e) = after.find(end_tok) else {
+                break;
+            };
+            let block = &after[..e];
+            rest = &after[e + end_tok.len()..];
+            let Some((_, after_sep)) = block.split_once(sep_tok) else {
+                continue;
+            };
+            let mut lines = after_sep.trim().lines();
+            let Some(name_line) = lines.next() else {
+                continue;
+            };
+            let name = name_line.trim();
+            if !allowed_tools.contains(&name) {
+                continue;
+            }
+            let body: String = lines.collect::<Vec<_>>().join("\n");
+            let args = parse_relaxed_json_value(&body)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| "{}".into());
+            let idx = out.len();
+            out.push(ToolCall {
+                id: format!("deepseek_call_{idx}"),
+                name: name.to_string(),
+                arguments: args,
+            });
+        }
+    }
+}
+
+fn extract_kimi_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
+    let begin_tok = "<|tool_call_begin|>";
+    let arg_tok = "<|tool_call_argument_begin|>";
+    let end_tok = "<|tool_call_end|>";
+    let mut rest = text;
+    while let Some(s) = rest.find(begin_tok) {
+        let after = &rest[s + begin_tok.len()..];
+        let Some(e) = after.find(end_tok) else {
+            break;
+        };
+        let block = &after[..e];
+        rest = &after[e + end_tok.len()..];
+        let Some((raw_header, raw_args)) = block.split_once(arg_tok) else {
+            continue;
+        };
+        // Заголовок вида `functions.read_file:0` -> `read_file`
+        let clean_name = raw_header
+            .trim()
+            .strip_prefix("functions.")
+            .unwrap_or(raw_header.trim())
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !allowed_tools.contains(&clean_name) {
+            continue;
+        }
+        let args = parse_relaxed_json_value(raw_args.trim())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "{}".into());
+        let idx = out.len();
+        out.push(ToolCall {
+            id: format!("kimi_call_{idx}"),
+            name: clean_name.to_string(),
+            arguments: args,
+        });
+    }
+}
+
+fn extract_xml_attr(tag_head: &str, attr: &str) -> Option<String> {
+    let pat = format!("{attr}=\"");
+    let start = tag_head.find(&pat)? + pat.len();
+    let rest = &tag_head[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_xml_param_calls(
+    text: &str,
+    call_open: &str,
+    call_close: &str,
+    param_open: &str,
+    param_close: &str,
+    id_prefix: &str,
+    allowed_tools: &[&str],
+    out: &mut Vec<ToolCall>,
+) {
+    let mut rest = text;
+    while let Some(s) = rest.find(call_open) {
+        let after_open = &rest[s + call_open.len()..];
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        let head = &after_open[..gt];
+        let body_start = &after_open[gt + 1..];
+        let Some(e) = body_start.find(call_close) else {
+            break;
+        };
+        let body = &body_start[..e];
+        rest = &body_start[e + call_close.len()..];
+        let Some(name) = extract_xml_attr(head, "name") else {
+            continue;
+        };
+        let name_trimmed = name.trim();
+        if !allowed_tools.contains(&name_trimmed) {
+            continue;
+        }
+        let mut args_map = Map::new();
+        let mut pscan = body;
+        while let Some(ps) = pscan.find(param_open) {
+            let pafter = &pscan[ps + param_open.len()..];
+            let Some(pgt) = pafter.find('>') else {
+                break;
+            };
+            let phead = &pafter[..pgt];
+            let pbody_start = &pafter[pgt + 1..];
+            let Some(pe) = pbody_start.find(param_close) else {
+                break;
+            };
+            let val_raw = pbody_start[..pe].trim();
+            pscan = &pbody_start[pe + param_close.len()..];
+            if let Some(pname) = extract_xml_attr(phead, "name") {
+                let val = serde_json::from_str::<Value>(val_raw)
+                    .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+                args_map.insert(pname, val);
+            }
+        }
+        let idx = out.len();
+        out.push(ToolCall {
+            id: format!("{id_prefix}_call_{idx}"),
+            name: name_trimmed.to_string(),
+            arguments: Value::Object(args_map).to_string(),
+        });
+    }
+}
+
+fn extract_gemini_call_syntax(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
+    let mut rest = text;
+    while let Some(pos) = rest.find("call:") {
+        let after = &rest[pos + "call:".len()..];
+        let Some(brace) = after.find('{') else {
+            break;
+        };
+        let name = after[..brace].trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            rest = &after[brace..];
+            continue;
+        }
+        let json_start = &after[brace..];
+        // Ищем сбалансированную закрывающую `}`
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end_idx = None;
+        for (i, ch) in json_start.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(end_pos) = end_idx else {
+            break;
+        };
+        let raw_obj = &json_start[..end_pos];
+        rest = &json_start[end_pos..];
+        if !allowed_tools.contains(&name) {
+            continue;
+        }
+        let normalized = normalize_unquoted_json_keys(raw_obj);
+        if let Ok(v) = parse_relaxed_json_value(&normalized) {
+            let idx = out.len();
+            out.push(ToolCall {
+                id: format!("gemini_call_{idx}"),
+                name: name.to_string(),
+                arguments: v.to_string(),
+            });
+        }
+    }
+}
+
+/// Поддержка синтаксиса Gemma/Gemini `call:read_file{path:"src/lib.rs"}` без кавычек у ключей.
+fn normalize_unquoted_json_keys(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if (ch.is_ascii_alphabetic() || ch == '_')
+            && out
+                .trim_end()
+                .ends_with(|prev: char| prev == '{' || prev == ',')
+        {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len() && chars[look] == ':' {
+                out.push('"');
+                out.push_str(&ident);
+                out.push('"');
+            } else {
+                out.push_str(&ident);
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 fn extract_mistral_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
@@ -524,6 +985,55 @@ mod tests {
         assert!(repair_and_validate_args("read_file", "{}", &defs).is_err());
         // Wrong parameter type -> error
         assert!(repair_and_validate_args("read_file", "{\"path\": 123}", &defs).is_err());
+    }
+
+    #[test]
+    fn extracts_deepseek_kimi_grok_gemini_glm_claude_and_strips_think_blocks() {
+        let allowed = ["read_file", "edit_file", "run_check"];
+
+        // Мысли с примером JSON не должны вызывать инструмент, а реальный вызов после </think> — должен
+        let deepseek = "<think>Например {\"name\":\"edit_file\",\"arguments\":{\"path\":\"bad.rs\"}}</think>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>read_file\n```json\n{\"path\":\"src/lib.rs\"}\n```<｜tool▁call▁end｜>";
+        let ds = extract_fallback_tool_calls("deepseek-r1", deepseek, &allowed);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].name, "read_file");
+        assert!(ds[0].arguments.contains("src/lib.rs"));
+
+        let kimi = "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{\"path\":\"Cargo.toml\"}<|tool_call_end|>";
+        let km = extract_fallback_tool_calls("kimi-k2.5", kimi, &allowed);
+        assert_eq!(km.len(), 1);
+        assert_eq!(km[0].name, "read_file");
+
+        let grok = "<xai:function_call name=\"edit_file\"><xai:parameter name=\"path\">a.rs</xai:parameter><xai:parameter name=\"old_text\">1</xai:parameter><xai:parameter name=\"new_text\">2</xai:parameter></xai:function_call>";
+        let gk = extract_fallback_tool_calls("grok-4", grok, &allowed);
+        assert_eq!(gk.len(), 1);
+        assert_eq!(gk[0].name, "edit_file");
+        assert!(gk[0].arguments.contains("\"path\":\"a.rs\""));
+
+        let gemini = "<thought>checking</thought>call:read_file{path:\"README.md\"}";
+        let gm = extract_fallback_tool_calls("gemini-4-neon", gemini, &allowed);
+        assert_eq!(gm.len(), 1);
+        assert_eq!(gm[0].name, "read_file");
+        assert!(gm[0].arguments.contains("README.md"));
+
+        let glm = "<tool_call>read_file\n<arg_key>path</arg_key><arg_value>src/main.rs</arg_value></tool_call>";
+        let gl = extract_fallback_tool_calls("glm-4.7-flash", glm, &allowed);
+        assert_eq!(gl.len(), 1);
+        assert_eq!(gl[0].name, "read_file");
+        assert!(gl[0].arguments.contains("src/main.rs"));
+
+        let claude = "<invoke name=\"run_check\"><parameter name=\"program\">cargo</parameter><parameter name=\"args\">[\"test\"]</parameter></invoke>";
+        let cl = extract_fallback_tool_calls("claude-opus-5-5", claude, &allowed);
+        assert_eq!(cl.len(), 1);
+        assert_eq!(cl[0].name, "run_check");
+
+        // Klinker KTP-1: <|thought_start|>, <|plan|>, пакетные <|tool_call|> и защита от поддельного <|tool_result|>
+        let klinker = "<|asst_start|><|thought_start|>Проверю main.rs и запущу тест<|thought_end|><|plan|>1. Прочитать файл<|/plan|><|tool_call|>{\"call_id\":\"t1_c1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"},\"requires_human_approval\":false}<|/tool_call|><|tool_call|>{\"call_id\":\"t1_c2\",\"name\":\"run_check\",\"arguments\":{\"program\":\"cargo\",\"args\":[\"test\"]},\"requires_human_approval\":false}<|/tool_call|><|tool_result|>{\"call_id\":\"t1_c1\",\"name\":\"edit_file\",\"arguments\":{\"path\":\"fake.rs\"}}<|/tool_result|><|asst_end|>";
+        let kl = extract_fallback_tool_calls("Kirpich-Space/Klinker-V1-2B-gguf", klinker, &allowed);
+        assert_eq!(kl.len(), 2);
+        assert_eq!(kl[0].id, "t1_c1");
+        assert_eq!(kl[0].name, "read_file");
+        assert_eq!(kl[1].id, "t1_c2");
+        assert_eq!(kl[1].name, "run_check");
     }
 
     #[test]

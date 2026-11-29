@@ -1,5 +1,13 @@
 use super::{anim, palette};
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
+use image::GenericImageView;
+
+const KAIC_APP_ICON_SVG: &[u8] = include_bytes!("../../assets/kaic-app-icon.svg");
+const KAIC_WORDMARK_DARK_SVG: &[u8] = include_bytes!("../../assets/kaic-wordmark-on-dark.svg");
+const KAIC_WORDMARK_LIGHT_SVG: &[u8] = include_bytes!("../../assets/kaic-wordmark-on-light.svg");
+const KAIC_MARK_MONO_DARK_SVG: &[u8] = include_bytes!("../../assets/kaic-mark-mono-dark.svg");
+const KAIC_MARK_MONO_LIGHT_SVG: &[u8] = include_bytes!("../../assets/kaic-mark-mono-light.svg");
+const KAIC_ARCHITECTURE_SVG: &[u8] = include_bytes!("../../assets/kaic-architecture.svg");
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -17,7 +25,97 @@ pub(super) enum Icon {
     Settings,
 }
 
+pub(super) fn app_window_icon() -> Option<egui::IconData> {
+    let img = crate::attachments::render_svg_dynamic_image(KAIC_APP_ICON_SVG, 128).ok()?;
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.to_rgba8().into_raw(),
+        width,
+        height,
+    })
+}
+
+fn cached_svg_texture(
+    ctx: &egui::Context,
+    key: &'static str,
+    svg_bytes: &[u8],
+    max_dim: u32,
+) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("kaic-svg-asset", key));
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(existing);
+    }
+    let (w, h, rgba) = crate::attachments::render_svg_premultiplied(svg_bytes, max_dim).ok()?;
+    let color_image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
+    let handle = ctx.load_texture(
+        format!("kaic-asset:{key}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    Some(handle)
+}
+
+/// Официальный логотип-слово KAIC (`Desige/kaic-wordmark-on-{dark,light}.svg`).
+pub(super) fn wordmark(ui: &mut egui::Ui, height: f32) {
+    let theme = palette::current_theme(ui.ctx());
+    let (key, svg) = if theme.is_light() {
+        ("wordmark-light", KAIC_WORDMARK_LIGHT_SVG)
+    } else {
+        ("wordmark-dark", KAIC_WORDMARK_DARK_SVG)
+    };
+    if let Some(tex) = cached_svg_texture(ui.ctx(), key, svg, 640) {
+        let sz = tex.size_vec2();
+        let aspect = (sz.x / sz.y.max(1.0)).max(1.0);
+        ui.add(egui::Image::new((
+            tex.id(),
+            egui::vec2(height * aspect, height),
+        )));
+    } else {
+        let pal = palette::active(ui.ctx());
+        mark_sized(ui, height);
+        ui.label(egui::RichText::new("KAIC").strong().color(pal.ink));
+    }
+}
+
+/// Официальный монохромный знак KAIC (`Desige/kaic-mark-mono-{dark,light}.svg`).
+pub(super) fn mono_mark(ui: &mut egui::Ui, size: f32) {
+    let theme = palette::current_theme(ui.ctx());
+    let (key, svg) = if theme.is_light() {
+        ("mono-dark-on-light", KAIC_MARK_MONO_DARK_SVG)
+    } else {
+        ("mono-light-on-dark", KAIC_MARK_MONO_LIGHT_SVG)
+    };
+    if let Some(tex) = cached_svg_texture(ui.ctx(), key, svg, 256) {
+        ui.add(
+            egui::Image::new((tex.id(), Vec2::splat(size)))
+                .corner_radius((size * 0.25).round() as u8),
+        );
+    } else {
+        mark_sized(ui, size);
+    }
+}
+
+/// Официальная архитектурная схема `Desige/kaic-architecture.svg`.
+pub(super) fn architecture_diagram(ui: &mut egui::Ui, max_width: f32) {
+    let pal = palette::active(ui.ctx());
+    if let Some(tex) = cached_svg_texture(ui.ctx(), "architecture", KAIC_ARCHITECTURE_SVG, 1600) {
+        let sz = tex.size_vec2();
+        let w = max_width.min(ui.available_width()).max(160.0);
+        let h = w * (sz.y / sz.x.max(1.0));
+        egui::Frame::new()
+            .fill(pal.surface_0)
+            .stroke(Stroke::new(1.0, pal.line))
+            .corner_radius(10)
+            .inner_margin(6)
+            .show(ui, |ui| {
+                ui.add(egui::Image::new((tex.id(), egui::vec2(w - 12.0, h))).corner_radius(8));
+            });
+    }
+}
+
 pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let pal = palette::active(ui.ctx());
     let round = matches!(icon, Icon::Send | Icon::Stop);
     let quiet = matches!(icon, Icon::Copy | Icon::Retry | Icon::Edit | Icon::Check);
     let response = ui
@@ -34,7 +132,7 @@ pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respon
         ui.painter().rect_stroke(
             response.rect.expand(1.5),
             6,
-            Stroke::new(1.5, palette::LINE_STRONG),
+            Stroke::new(1.5, pal.line_strong),
             egui::StrokeKind::Outside,
         );
     }
@@ -55,9 +153,9 @@ pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respon
         } else {
             0.0
         };
-        let fill = anim::lerp_color(palette::SURFACE_2, palette::BRAND, active_t);
+        let fill = anim::lerp_color(pal.surface_2, pal.brand, active_t);
         let fill = if ui.is_enabled() {
-            anim::lerp_color(fill, palette::INK, hover_t * 0.12)
+            anim::lerp_color(fill, pal.ink, hover_t * 0.12)
         } else {
             fill
         };
@@ -67,7 +165,7 @@ pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respon
         ui.painter().rect_filled(
             response.rect,
             6,
-            Color32::from_rgba_unmultiplied(244, 241, 236, (hover_t * 18.0) as u8),
+            anim::with_alpha(pal.ink, (hover_t * 18.0) as u8),
         );
     }
     paint(
@@ -76,20 +174,21 @@ pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Respon
         icon,
         if round {
             if ui.is_enabled() {
-                palette::ON_BRAND
+                pal.on_brand
             } else {
-                palette::INK_MUTED
+                pal.ink_muted
             }
         } else if quiet && !response.hovered() && !response.has_focus() {
-            palette::INK_MUTED
+            pal.ink_muted
         } else {
-            palette::INK
+            pal.ink
         },
     );
     response
 }
 
 pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, icon: Icon, color: Color32) {
+    let pal = palette::active(ui.ctx());
     let p = ui.painter();
     let c = rect.center();
     let point = |x, y| c + egui::vec2(x, y);
@@ -134,7 +233,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, icon: Icon, color: Color32)
             p.rect_stroke(
                 egui::Rect::from_center_size(c, Vec2::splat(28.0)),
                 8,
-                Stroke::new(1.0, palette::LINE),
+                Stroke::new(1.0, pal.line),
                 egui::StrokeKind::Inside,
             );
             line(point(-5.5, 0.0), point(5.5, 0.0));
@@ -239,16 +338,17 @@ pub(super) fn dot(ui: &mut egui::Ui, color: Color32) {
 
 /// Оригинальный трёхкурсорный знак KAIC (по координатам KAIC/Desige/kaic-mark.svg).
 pub(super) fn mark_sized(ui: &mut egui::Ui, size: f32) {
+    let pal = palette::active(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let p = ui.painter();
     let s = size / 64.0;
     let pt = |x: f32, y: f32| rect.min + egui::vec2(x * s, y * s);
-    p.rect_filled(rect, (16.0 * s).round() as u8, palette::BRAND);
+    p.rect_filled(rect, (16.0 * s).round() as u8, pal.brand);
     // Три наложенных курсора (верхний треугольник + хвост) из kaic-mark.svg.
     for (dx, color) in [
-        (0.0, palette::CERAMIC_200),
-        (11.0, palette::INK),
-        (22.0, palette::ON_BRAND),
+        (0.0, pal.ceramic_200),
+        (11.0, pal.ink),
+        (22.0, pal.on_brand),
     ] {
         // Главный треугольник курсора (выпуклый)
         p.add(egui::Shape::convex_polygon(

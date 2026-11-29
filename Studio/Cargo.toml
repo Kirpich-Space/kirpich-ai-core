@@ -4,7 +4,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
-description = "Локальная нативная студия диалогов, терминала и агентов"
+description = "KAIC Harness и нативная студия для теста моделей KAIC Studio"
+default-run = "kaic"
+
+[[bin]]
+name = "kaic"
+path = "src/bin/kaic.rs"
+
+[[bin]]
+name = "kaic-studio"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"

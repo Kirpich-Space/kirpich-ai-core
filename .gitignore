@@ -35,3 +35,17 @@ kaic.toml
 # OS
 .DS_Store
 Thumbs.db
+
+# Локальные веса моделей в корневой папке LLMs/ (не коммитятся в Git)
+LLMs/*.gguf
+LLMs/**/*.gguf
+LLMs/*.safetensors
+LLMs/**/*.safetensors
+LLMs/*.bin
+LLMs/**/*.bin
+LLMs/*.pt
+LLMs/**/*.pt
+LLMs/*.part
+LLMs/**/*.part
+LLMs/*.range
+LLMs/**/*.range

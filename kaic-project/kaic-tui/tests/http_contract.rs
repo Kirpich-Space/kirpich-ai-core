@@ -292,6 +292,38 @@ async fn backend_shaped_tasks_models_and_scheduler_status_remain_readable() {
 }
 
 #[tokio::test]
+async fn task_summaries_follow_cursor_and_retain_legacy_compatibility() {
+    let mut newer = task("running");
+    newer["id"] = json!("21111111-2222-4333-8444-555555555555");
+    newer["updated_at"] = json!("2026-10-18T12:00:00.001Z");
+    newer["context"] = json!([]);
+    let mut older = task("done");
+    older["context"] = json!([]);
+    let server = Server::start(vec![
+        Response::Http(200, json!({"tasks": [older], "next": TASK_ID}).to_string()),
+        Response::Http(200, json!({"tasks": [newer], "next": null}).to_string()),
+    ])
+    .await;
+    let tasks = server.client().list_task_summaries().await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].status, TaskStatus::Running);
+    assert_eq!(tasks[1].status, TaskStatus::Done);
+    assert!(tasks.iter().all(|task| task.context.is_empty()));
+    let requests = server.finish().await;
+    assert_eq!(requests[0].path, "/task-summaries");
+    assert_eq!(requests[1].path, format!("/task-summaries?after={TASK_ID}"));
+
+    let legacy = Server::start(vec![
+        Response::Http(404, String::new()),
+        Response::Http(200, json!([task("done")]).to_string()),
+    ])
+    .await;
+    let tasks = legacy.client().list_task_summaries().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(legacy.finish().await[1].path, "/tasks");
+}
+
+#[tokio::test]
 async fn task_writes_preserve_text_and_never_enable_manual_models_implicitly() {
     let server = Server::start(vec![
         Response::Http(200, task("running").to_string()),

@@ -17,6 +17,109 @@ use std::{
     time::{Duration, Instant},
 };
 pub const BINDIR: &str = "/home/kirpich/.llama.cpp/build/bin";
+/// Минимальный безопасный запас свободной VRAM GPU (МиБ) для запуска `llama-server` на GPU в режиме Auto.
+/// Ниже этого порога (`--fit on -fitt 768` + CUDA-контекст + KV) КАИС сразу запускается на CPU,
+/// не выделяя память на занятой видеокарте.
+pub const MIN_SAFE_GPU_FREE_VRAM_MIB: u64 = 1536;
+
+/// Режим выбора вычислительного устройства для локального `llama-server`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeDevice {
+    #[default]
+    Auto,
+    Cpu,
+    GpuOnly,
+}
+
+impl ComputeDevice {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Cpu, Self::GpuOnly];
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "gpu-cpu" | "fallback" | "default" => Some(Self::Auto),
+            "cpu" | "cpu-only" | "none" => Some(Self::Cpu),
+            "gpu" | "cuda" | "gpu-only" => Some(Self::GpuOnly),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("KAIC_DEVICE")
+            .ok()
+            .and_then(|v| Self::parse_str(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::GpuOnly => "gpu",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто (GPU → CPU)",
+            Self::Cpu => "Только CPU",
+            Self::GpuOnly => "Только GPU",
+        }
+    }
+
+    pub fn short_tag_ru(self) -> &'static str {
+        match self {
+            Self::Auto => "авто GPU→CPU",
+            Self::Cpu => "CPU",
+            Self::GpuOnly => "GPU",
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&d| d == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+}
+
+/// Фактически активный backend запущенного `ManagedServer`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ActiveBackend {
+    Gpu { free_vram_mib: Option<u64> },
+    CpuFallback { reason: String },
+    CpuForced,
+}
+
+impl ActiveBackend {
+    pub fn is_cpu(&self) -> bool {
+        !matches!(self, Self::Gpu { .. })
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        if self.is_cpu() { "CPU" } else { "GPU" }
+    }
+
+    pub fn summary_ru(&self) -> String {
+        match self {
+            Self::Gpu {
+                free_vram_mib: Some(mib),
+            } => format!("GPU (свободно VRAM при старте: {mib} МиБ)"),
+            Self::Gpu {
+                free_vram_mib: None,
+            } => "GPU".into(),
+            Self::CpuFallback { reason } => format!("CPU (автопереход: {reason})"),
+            Self::CpuForced => "CPU (выбрано принудительно)".into(),
+        }
+    }
+}
+
+/// Информация о свободной и общей VRAM NVIDIA GPU по данным `nvidia-smi` без инициализации CUDA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuVramInfo {
+    pub free_mib: u64,
+    pub total_mib: Option<u64>,
+}
+
 pub fn check_budget(messages: &[Message], context: u32, output: u32) -> Result<()> {
     // UTF-8 bytes are deliberately conservative; exact tokenizer check follows startup.
     let estimate: usize =
@@ -28,7 +131,37 @@ pub fn check_budget(messages: &[Message], context: u32, output: u32) -> Result<(
     }
     Ok(())
 }
+
+fn validate_profile_flags(flags: &[String]) -> Result<()> {
+    for pair in flags.chunks(2) {
+        if pair.len() != 2 {
+            bail!("Непарный экспертный флаг профиля");
+        }
+        match pair[0].as_str() {
+            "-ncmoe" | "--n-cpu-moe" => {
+                let n = pair[1]
+                    .parse::<u32>()
+                    .context("Неверное число CPU MoE слоёв")?;
+                if n > 1024 {
+                    bail!("Слишком много MoE слоёв");
+                }
+            }
+            "-ot" | "--override-tensor" => {
+                if pair[1].len() > 1024
+                    || !pair[1].ends_with("=CPU")
+                    || pair[1].chars().any(char::is_control)
+                {
+                    bail!("Разрешена только карта экспертных тензоров в CPU");
+                }
+            }
+            _ => bail!("Не разрешён флаг профиля: {}", pair[0]),
+        }
+    }
+    Ok(())
+}
+
 pub fn server_args(path: &Path, port: u16, p: &Profile) -> Result<Vec<String>> {
+    validate_profile_flags(&p.flags)?;
     let mut a = vec![
         "--model".into(),
         path.to_str().context("Путь модели не UTF-8")?.into(),
@@ -63,33 +196,103 @@ pub fn server_args(path: &Path, port: u16, p: &Profile) -> Result<Vec<String>> {
         "--reasoning".into(),
         "off".into(),
     ];
-    for pair in p.flags.chunks(2) {
-        if pair.len() != 2 {
-            bail!("Непарный экспертный флаг профиля");
-        }
-        match pair[0].as_str() {
-            "-ncmoe" | "--n-cpu-moe" => {
-                let n = pair[1]
-                    .parse::<u32>()
-                    .context("Неверное число CPU MoE слоёв")?;
-                if n > 1024 {
-                    bail!("Слишком много MoE слоёв");
-                }
-            }
-            "-ot" | "--override-tensor" => {
-                if pair[1].len() > 1024
-                    || !pair[1].ends_with("=CPU")
-                    || pair[1].chars().any(char::is_control)
-                {
-                    bail!("Разрешена только карта экспертных тензоров в CPU");
-                }
-            }
-            _ => bail!("Не разрешён флаг профиля: {}", pair[0]),
-        }
-        a.extend_from_slice(pair);
-    }
+    a.extend_from_slice(&p.flags);
     Ok(a)
 }
+
+/// Аргументы запуска `llama-server` строго на CPU (без выгрузки слоёв на GPU и с отключённым `--fit`).
+pub fn server_args_cpu(
+    path: &Path,
+    port: u16,
+    p: &Profile,
+    supports_device_flag: bool,
+) -> Result<Vec<String>> {
+    validate_profile_flags(&p.flags)?;
+    let mut a = vec![
+        "--model".into(),
+        path.to_str().context("Путь модели не UTF-8")?.into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--fit".into(),
+        "off".into(),
+    ];
+    if supports_device_flag {
+        a.push("--device".into());
+        a.push("none".into());
+    }
+    a.extend([
+        "-ngl".into(),
+        "0".into(),
+        "-c".into(),
+        p.context.to_string(),
+        "-b".into(),
+        "512".into(),
+        "-ub".into(),
+        "128".into(),
+        "-fa".into(),
+        "auto".into(),
+        "-t".into(),
+        p.threads.to_string(),
+        "-ctk".into(),
+        "f16".into(),
+        "-ctv".into(),
+        "f16".into(),
+        "-np".into(),
+        "1".into(),
+        "--offline".into(),
+        "--no-webui".into(),
+        "--no-context-shift".into(),
+        "--log-disable".into(),
+        "--reasoning".into(),
+        "off".into(),
+    ]);
+    Ok(a)
+}
+
+/// Запрашивает свободную и общую VRAM через `nvidia-smi` без создания CUDA-контекста.
+pub fn probe_gpu_vram() -> Result<GpuVramInfo> {
+    probe_gpu_vram_with(std::ffi::OsStr::new("nvidia-smi"))
+}
+
+fn probe_gpu_vram_with(program: &std::ffi::OsStr) -> Result<GpuVramInfo> {
+    let output = Command::new(program)
+        .args([
+            "--query-gpu=memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .context("Не удалось опросить VRAM GPU через nvidia-smi")?;
+    if !output.status.success() {
+        bail!("nvidia-smi завершился с ошибкой ({})", output.status);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut best: Option<GpuVramInfo> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.split(',').map(str::trim);
+        let Some(free_raw) = cols.next() else {
+            continue;
+        };
+        let Ok(free_mib) = free_raw.parse::<u64>() else {
+            continue;
+        };
+        let total_mib = cols.next().and_then(|t| t.parse::<u64>().ok());
+        let info = GpuVramInfo {
+            free_mib,
+            total_mib,
+        };
+        if best.is_none_or(|b| info.free_mib > b.free_mib) {
+            best = Some(info);
+        }
+    }
+    best.context("nvidia-smi не вернул числовой объём свободной VRAM")
+}
+
 pub fn gpu_available() -> Result<()> {
     gpu_available_with(std::ffi::OsStr::new("nvidia-smi"))
 }
@@ -182,6 +385,9 @@ pub struct ManagedServer {
     pub repo: String,
     pub profile: Profile,
     pub endpoint: LocalEndpoint,
+    pub backend: ActiveBackend,
+    pub device_mode: ComputeDevice,
+    requested_context: u32,
     identity: ModelIdentity,
     key: InstanceKey,
     port: u16,
@@ -194,6 +400,46 @@ impl Drop for ManagedServer {
 }
 impl ManagedServer {
     pub async fn start(model: &Model, override_context: u32, cancel: &Cancel) -> Result<Self> {
+        Self::start_with_device(
+            model,
+            override_context,
+            ComputeDevice::from_env(),
+            cancel,
+            |_| {},
+        )
+        .await
+    }
+
+    pub async fn start_with_device(
+        model: &Model,
+        override_context: u32,
+        device: ComputeDevice,
+        cancel: &Cancel,
+        on_status: impl FnMut(String),
+    ) -> Result<Self> {
+        let bin = PathBuf::from(format!("{BINDIR}/llama-server"));
+        Self::start_with_bins(
+            model,
+            override_context,
+            device,
+            cancel,
+            &bin,
+            std::ffi::OsStr::new("nvidia-smi"),
+            on_status,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_bins(
+        model: &Model,
+        override_context: u32,
+        device: ComputeDevice,
+        cancel: &Cancel,
+        llama_server_bin: &Path,
+        nvidia_smi_bin: &std::ffi::OsStr,
+        mut on_status: impl FnMut(String),
+    ) -> Result<Self> {
         if cancel.is_cancelled() {
             bail!("Запуск модели остановлен");
         }
@@ -201,30 +447,20 @@ impl ManagedServer {
             bail!("Модель не проверена, отсутствует или размер не совпадает с манифестом");
         }
         // Re-read at every new model start, never cache tuning values across launches.
-        let mut profile = live_profile(&model.repo)?;
+        let mut base_profile = live_profile(&model.repo)?;
         if override_context > 0 {
             if !(512..=2_097_152).contains(&override_context) {
                 bail!("Контекст должен быть от 512 до 2097152");
             }
-            profile.context = override_context;
+            base_profile.context = override_context;
         }
+        let requested_context = base_profile.context;
         let identity = ModelIdentity::of(model)?;
-        gpu_available()?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
-        let mut args = server_args(&identity.path, port, &profile)?;
-        let key = InstanceKey::new()?;
-        let alias = format!("kaic-studio-{}", uuid::Uuid::new_v4());
-        args.extend([
-            "--api-key-file".into(),
-            key.path.to_string_lossy().into(),
-            "--alias".into(),
-            alias.clone(),
-        ]);
-        let help = Command::new(format!("{BINDIR}/llama-server"))
+
+        let help = Command::new(llama_server_bin)
             .env_clear()
             .env("LD_LIBRARY_PATH", format!("{BINDIR}:/opt/cuda/lib64"))
+            .env("CUDA_VISIBLE_DEVICES", "")
             .arg("--help")
             .output()
             .context("Не найден llama-server")?;
@@ -242,16 +478,197 @@ impl ManagedServer {
                 bail!("Установленный llama-server не подтверждает параметр {flag}");
             }
         }
-        let mut launch = Command::new(format!("{BINDIR}/llama-server"));
+        let supports_device_flag = help.contains("--device");
+
+        let mut cpu_profile = base_profile.clone();
+        if override_context == 0 && cpu_profile.context > 32_768 {
+            cpu_profile.context = 32_768;
+        }
+
+        match device {
+            ComputeDevice::Cpu => {
+                on_status(format!("Запуск {} на CPU (GPU отключён)…", model.alias()));
+                Self::spawn_attempt(
+                    llama_server_bin,
+                    model,
+                    &identity,
+                    cpu_profile,
+                    requested_context,
+                    device,
+                    ActiveBackend::CpuForced,
+                    true,
+                    supports_device_flag,
+                    cancel,
+                )
+                .await
+            }
+            ComputeDevice::GpuOnly => {
+                gpu_available_with(nvidia_smi_bin)?;
+                let free_vram_mib = probe_gpu_vram_with(nvidia_smi_bin).ok().map(|v| v.free_mib);
+                on_status(format!("Запуск {} на GPU…", model.alias()));
+                Self::spawn_attempt(
+                    llama_server_bin,
+                    model,
+                    &identity,
+                    base_profile,
+                    requested_context,
+                    device,
+                    ActiveBackend::Gpu { free_vram_mib },
+                    false,
+                    supports_device_flag,
+                    cancel,
+                )
+                .await
+            }
+            ComputeDevice::Auto => match probe_gpu_vram_with(nvidia_smi_bin) {
+                Err(_) => {
+                    let reason = "драйвер GPU недоступен".to_string();
+                    on_status(format!(
+                        "GPU недоступен — автоматический запуск {} на CPU…",
+                        model.alias()
+                    ));
+                    Self::spawn_attempt(
+                        llama_server_bin,
+                        model,
+                        &identity,
+                        cpu_profile,
+                        requested_context,
+                        device,
+                        ActiveBackend::CpuFallback { reason },
+                        true,
+                        supports_device_flag,
+                        cancel,
+                    )
+                    .await
+                }
+                Ok(vram) if vram.free_mib < MIN_SAFE_GPU_FREE_VRAM_MIB => {
+                    let reason = format!(
+                        "свободно {} МиБ VRAM при пороге {} МиБ",
+                        vram.free_mib, MIN_SAFE_GPU_FREE_VRAM_MIB
+                    );
+                    on_status(format!(
+                        "Недостаточно свободной VRAM GPU ({} МиБ) — автоматический запуск {} на CPU…",
+                        vram.free_mib,
+                        model.alias()
+                    ));
+                    Self::spawn_attempt(
+                        llama_server_bin,
+                        model,
+                        &identity,
+                        cpu_profile,
+                        requested_context,
+                        device,
+                        ActiveBackend::CpuFallback { reason },
+                        true,
+                        supports_device_flag,
+                        cancel,
+                    )
+                    .await
+                }
+                Ok(vram) => {
+                    on_status(format!(
+                        "Запуск {} на GPU (свободно {} МиБ VRAM)…",
+                        model.alias(),
+                        vram.free_mib
+                    ));
+                    match Self::spawn_attempt(
+                        llama_server_bin,
+                        model,
+                        &identity,
+                        base_profile,
+                        requested_context,
+                        device,
+                        ActiveBackend::Gpu {
+                            free_vram_mib: Some(vram.free_mib),
+                        },
+                        false,
+                        supports_device_flag,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(srv) => Ok(srv),
+                        Err(gpu_err) => {
+                            if cancel.is_cancelled() {
+                                return Err(gpu_err);
+                            }
+                            on_status(format!(
+                                "Не хватило памяти GPU при старте — перезапуск {} на CPU…",
+                                model.alias()
+                            ));
+                            let reason = "ошибка выделения памяти GPU при старте".to_string();
+                            Self::spawn_attempt(
+                                llama_server_bin,
+                                model,
+                                &identity,
+                                cpu_profile,
+                                requested_context,
+                                device,
+                                ActiveBackend::CpuFallback { reason },
+                                true,
+                                supports_device_flag,
+                                cancel,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Запуск на GPU не удался ({gpu_err:#}), резервный запуск на CPU также завершился ошибкой"
+                                )
+                            })
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_attempt(
+        llama_server_bin: &Path,
+        model: &Model,
+        identity: &ModelIdentity,
+        profile: Profile,
+        requested_context: u32,
+        device_mode: ComputeDevice,
+        backend: ActiveBackend,
+        cpu_only: bool,
+        supports_device_flag: bool,
+        cancel: &Cancel,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let mut args = if cpu_only {
+            server_args_cpu(&identity.path, port, &profile, supports_device_flag)?
+        } else {
+            server_args(&identity.path, port, &profile)?
+        };
+        let key = InstanceKey::new()?;
+        let alias = format!("kaic-studio-{}", uuid::Uuid::new_v4());
+        args.extend([
+            "--api-key-file".into(),
+            key.path.to_string_lossy().into(),
+            "--alias".into(),
+            alias.clone(),
+        ]);
+        let mut launch = Command::new(llama_server_bin);
         // Own child must die with KAIC Studio: an orphaned server would hold VRAM
         // and make the next launch fail. Only our own child receives the signal.
         unsafe {
             use std::os::unix::process::CommandExt;
             launch.pre_exec(|| crate::platform::set_parent_death_signal());
         }
-        let mut child = launch
+        launch
             .env_clear()
-            .env("LD_LIBRARY_PATH", format!("{BINDIR}:/opt/cuda/lib64"))
+            .env("LD_LIBRARY_PATH", format!("{BINDIR}:/opt/cuda/lib64"));
+        if cpu_only {
+            launch
+                .env("CUDA_VISIBLE_DEVICES", "")
+                .env("HIP_VISIBLE_DEVICES", "")
+                .env("ROCR_VISIBLE_DEVICES", "")
+                .env("GGML_VK_VISIBLE_DEVICES", "");
+        }
+        let mut child = launch
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -282,7 +699,10 @@ impl ManagedServer {
             repo: model.repo.clone(),
             profile,
             endpoint: LocalEndpoint::parse(&format!("http://127.0.0.1:{port}"))?,
-            identity,
+            backend,
+            device_mode,
+            requested_context,
+            identity: identity.clone(),
             key,
             port,
         };
@@ -361,10 +781,22 @@ impl ManagedServer {
         }
         Ok(server)
     }
+
     pub fn matches(&mut self, model: &Model, context: u32) -> bool {
+        self.matches_with_device(model, context, self.device_mode)
+    }
+
+    pub fn matches_with_device(
+        &mut self,
+        model: &Model,
+        context: u32,
+        device: ComputeDevice,
+    ) -> bool {
         self.child.try_wait().is_ok_and(|s| s.is_none())
             && self.repo == model.repo
-            && context == self.profile.context
+            && self.device_mode == device
+            && (context == self.profile.context
+                || (self.requested_context > 0 && context == self.requested_context))
             && ModelIdentity::of(model).is_ok_and(|id| id == self.identity)
     }
     pub async fn chat(
@@ -528,6 +960,63 @@ async fn stream_agent_turn_authorized(
             && matches!(r.status().as_u16(), 400 | 422)
         {
             body.as_object_mut().map(|m| m.remove("grammar"));
+            r = auth(http.post(endpoint.route("/v1/chat/completions")))
+                .json(&body)
+                .send()
+                .await?;
+        }
+        // Автопереход на prompt-based tool calling (Klinker KTP-1, DeepSeek-Coder, Jamba, старые Mistral/Gemma/Llama),
+        // если встроенный Jinja-шаблон GGUF не поддерживает нативное поле `tools` в llama-server.
+        if !r.status().is_success()
+            && body.get("tools").is_some()
+            && matches!(r.status().as_u16(), 400 | 422 | 500)
+        {
+            let tool_names: Vec<&str> = tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            let hint = format!(
+                "\n[KAIC TOOL PROTOCOL] Доступные инструменты: {}. \
+                 Для вызова инструмента выведи строго блок <tool_call>{{\"name\":\"<имя>\",\"arguments\":{{...}}}}</tool_call> \
+                 или KTP-1 <|tool_call|>{{\"call_id\":\"c1\",\"name\":\"<имя>\",\"arguments\":{{...}},\"requires_human_approval\":false}}<|/tool_call|>.",
+                tool_names.join(", ")
+            );
+            let mut fallback_msgs = messages.to_vec();
+            if let Some(first) = fallback_msgs.first_mut()
+                && first["role"].as_str() == Some("system")
+                && let Some(prev) = first["content"].as_str()
+            {
+                first["content"] = json!(format!("{prev}{hint}"));
+            } else {
+                fallback_msgs.insert(0, json!({"role": "system", "content": hint}));
+            }
+            // Убираем role:"tool" / tool_calls, которые шаблон без tools может не понять, заменяя на обычные сообщения.
+            for m in &mut fallback_msgs {
+                if m["role"].as_str() == Some("tool") {
+                    let id = m["tool_call_id"].as_str().unwrap_or("call");
+                    let content = m["content"].as_str().unwrap_or("");
+                    *m = json!({
+                        "role": "user",
+                        "content": format!("<|tool_result|>{{\"call_id\":\"{id}\",\"output\":{}}}<|/tool_result|>", serde_json::to_string(content).unwrap_or_else(|_| "\"\"".into()))
+                    });
+                } else if m["role"].as_str() == Some("assistant") && m.get("tool_calls").is_some() {
+                    let prev_txt = m["content"].as_str().unwrap_or("").to_string();
+                    let calls_json = serde_json::to_string(&m["tool_calls"]).unwrap_or_default();
+                    *m = json!({
+                        "role": "assistant",
+                        "content": if prev_txt.is_empty() {
+                            format!("<tool_call>{calls_json}</tool_call>")
+                        } else {
+                            format!("{prev_txt}\n<tool_call>{calls_json}</tool_call>")
+                        }
+                    });
+                }
+            }
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("tools");
+                obj.remove("tool_choice");
+                obj.insert("messages".into(), json!(fallback_msgs));
+            }
             r = auth(http.post(endpoint.route("/v1/chat/completions")))
                 .json(&body)
                 .send()
@@ -781,6 +1270,11 @@ mod ownership_tests {
             repo: first.repo.clone(),
             profile: Profile::default(),
             endpoint: LocalEndpoint::parse("http://127.0.0.1:12345").unwrap(),
+            backend: ActiveBackend::Gpu {
+                free_vram_mib: None,
+            },
+            device_mode: ComputeDevice::Auto,
+            requested_context: 0,
             identity: ModelIdentity::of(first).unwrap(),
             key: InstanceKey::new().unwrap(),
             port: 12345,
@@ -855,5 +1349,267 @@ mod gpu_sharing_tests {
         std::fs::write(&probe, "#!/bin/sh\nexit 9\n").unwrap();
         std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(gpu_available_with(probe.as_os_str()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_model(dir: &Path) -> Model {
+        let gguf = dir.join("tiny-test.gguf");
+        std::fs::write(&gguf, b"GGUFtest").unwrap();
+        Model {
+            repo: "test-owner/tiny-test-GGUF".into(),
+            filename: "tiny-test.gguf".into(),
+            path: gguf,
+            size: 8,
+            sha256: "abc".into(),
+            status: "verified".into(),
+            generation_tps: None,
+            meets_10_tps: None,
+            chat_exit: None,
+        }
+    }
+
+    fn resolve_python3() -> PathBuf {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            let p = dir.join("python3");
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from("/usr/bin/python3")
+    }
+
+    fn write_mock_llama_server(
+        dir: &Path,
+        log_path: &Path,
+        fail_when_cuda_visible: bool,
+    ) -> PathBuf {
+        let py_script = dir.join("mock_llama.py");
+        let fail_flag = if fail_when_cuda_visible {
+            "True"
+        } else {
+            "False"
+        };
+        let py_code = format!(
+            r#"import http.server, json, os, sys
+
+LOG_PATH = {log_path:?}
+FAIL_ON_CUDA = {fail_flag}
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("--fit --device --no-context-shift --no-webui --reasoning --offline --api-key-file --alias")
+    sys.exit(0)
+
+cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+with open(LOG_PATH, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"cuda": cuda_vis, "args": args}}) + "\n")
+
+if FAIL_ON_CUDA and (cuda_vis is None or cuda_vis != ""):
+    sys.stderr.write("ggml_cuda_compute_forward: CUDA error: out of memory\n")
+    sys.exit(1)
+
+port = 0
+alias = ""
+key_file = ""
+i = 0
+while i < len(args):
+    if args[i] == "--port":
+        port = int(args[i + 1]); i += 2
+    elif args[i] == "--alias":
+        alias = args[i + 1]; i += 2
+    elif args[i] == "--api-key-file":
+        key_file = args[i + 1]; i += 2
+    else:
+        i += 1
+
+with open(key_file, "r", encoding="utf-8") as kf:
+    secret = kf.read().strip()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Authorization") != f"Bearer {{secret}}":
+            self.send_response(401)
+            self.end_headers()
+            return
+        if self.path == "/health":
+            payload = b'{{"status":"ok"}}'
+        elif self.path == "/v1/models":
+            payload = json.dumps({{"data": [{{"id": alias}}]}}).encode("utf-8")
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format, *a):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+            log_path = log_path.to_string_lossy().into_owned(),
+            fail_flag = fail_flag,
+        );
+        std::fs::write(&py_script, py_code).unwrap();
+
+        let wrapper = dir.join("llama-server");
+        let py = resolve_python3();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
+                py.display(),
+                py_script.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    }
+
+    fn write_mock_nvidia_smi(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("nvidia-smi");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+
+    #[test]
+    fn server_args_cpu_sets_fit_off_device_none_and_ngl_zero() {
+        let p = Profile {
+            context: 8192,
+            cache: "q8_0".into(),
+            flags: vec!["-ncmoe".into(), "4".into()],
+            threads: 8,
+            generation_tps: None,
+        };
+        let args = server_args_cpu(Path::new("/tmp/a.gguf"), 12345, &p, true).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--fit", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--device", "none"]));
+        assert!(args.windows(2).any(|w| w == ["-ngl", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-ctk", "f16"]));
+        assert!(args.windows(2).any(|w| w == ["-ctv", "f16"]));
+        assert!(!args.windows(2).any(|w| w == ["--fit", "on"]));
+        assert!(!args.iter().any(|x| x == "-fitt"));
+
+        let bad = Profile {
+            flags: vec!["--bad-flag".into(), "1".into()],
+            ..Profile::default()
+        };
+        assert!(server_args_cpu(Path::new("/tmp/a.gguf"), 12345, &bad, true).is_err());
+    }
+
+    #[test]
+    fn proactive_low_vram_launches_directly_on_cpu_with_cuda_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        let model = test_model(d.path());
+        let log_path = d.path().join("launches.jsonl");
+        let llama_bin = write_mock_llama_server(d.path(), &log_path, true);
+        let nv_bin = write_mock_nvidia_smi(d.path(), "#!/bin/sh\nprintf '170, 8188\\n'\nexit 0\n");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = Cancel::default();
+        let mut statuses = Vec::new();
+        let mut srv = rt
+            .block_on(ManagedServer::start_with_bins(
+                &model,
+                8192,
+                ComputeDevice::Auto,
+                &cancel,
+                &llama_bin,
+                nv_bin.as_os_str(),
+                |s| statuses.push(s),
+            ))
+            .expect("должен сразу запуститься на CPU при нехватке VRAM");
+
+        assert!(srv.backend.is_cpu());
+        assert!(matches!(srv.backend, ActiveBackend::CpuFallback { .. }));
+        assert!(srv.matches_with_device(&model, 8192, ComputeDevice::Auto));
+        assert!(!srv.matches_with_device(&model, 8192, ComputeDevice::Cpu));
+        assert!(statuses.iter().any(|s| s.contains("CPU")));
+        drop(srv);
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "должен быть ровно 1 запуск сразу на CPU");
+        assert_eq!(lines[0]["cuda"], "");
+        let args: Vec<String> = lines[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--fit", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--device", "none"]));
+        assert!(args.windows(2).any(|w| w == ["-ngl", "0"]));
+    }
+
+    #[test]
+    fn reactive_gpu_oom_crash_retries_and_succeeds_on_cpu() {
+        let d = tempfile::tempdir().unwrap();
+        let model = test_model(d.path());
+        let log_path = d.path().join("launches.jsonl");
+        let llama_bin = write_mock_llama_server(d.path(), &log_path, true);
+        let nv_bin = write_mock_nvidia_smi(d.path(), "#!/bin/sh\nprintf '4096, 8188\\n'\nexit 0\n");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = Cancel::default();
+        let mut statuses = Vec::new();
+        let srv = rt
+            .block_on(ManagedServer::start_with_bins(
+                &model,
+                8192,
+                ComputeDevice::Auto,
+                &cancel,
+                &llama_bin,
+                nv_bin.as_os_str(),
+                |s| statuses.push(s),
+            ))
+            .expect("Auto должен автоматически перейти на CPU после GPU OOM");
+
+        assert!(matches!(srv.backend, ActiveBackend::CpuFallback { .. }));
+        assert!(statuses.iter().any(|s| s.contains("перезапуск")));
+        drop(srv);
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "попытка 1 на GPU, попытка 2 на CPU");
+        assert!(lines[0]["cuda"].is_null());
+        assert_eq!(lines[1]["cuda"], "");
+
+        // Явный ComputeDevice::GpuOnly НЕ должен молча уходить на CPU
+        let err = rt
+            .block_on(ManagedServer::start_with_bins(
+                &model,
+                8192,
+                ComputeDevice::GpuOnly,
+                &cancel,
+                &llama_bin,
+                nv_bin.as_os_str(),
+                |_| {},
+            ))
+            .err()
+            .expect("GpuOnly обязан вернуть ошибку при GPU OOM");
+        assert!(format!("{err:#}").contains("out of memory"));
     }
 }

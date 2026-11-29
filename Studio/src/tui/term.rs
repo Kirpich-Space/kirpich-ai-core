@@ -7,6 +7,7 @@
 //! - Инкрементальный парсер UTF-8, CSI/SS3, Alt/Shift+Enter, bracketed paste и `Esc`-различения;
 //! - Unicode-ширина, перенос строк и санитизация ANSI-последовательностей из недоверенного вывода.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
 use std::sync::OnceLock;
@@ -59,6 +60,28 @@ pub fn terminal_size() -> (u16, u16) {
         }
     }
     (80, 24)
+}
+
+/// Отношение высоты к ширине одной ячейки шрифта терминала (`cell_h / cell_w`)
+/// по фактическим пиксельным размерам окна из `TIOCGWINSZ` (фоллбэк `2.05`).
+pub fn terminal_cell_aspect() -> f32 {
+    #[cfg(unix)]
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+            && ws.ws_xpixel > 0
+            && ws.ws_ypixel > 0
+        {
+            let cell_w = ws.ws_xpixel as f32 / ws.ws_col as f32;
+            let cell_h = ws.ws_ypixel as f32 / ws.ws_row as f32;
+            if cell_w > 1.0 && cell_h > 1.0 {
+                return (cell_h / cell_w).clamp(1.4, 3.0);
+            }
+        }
+    }
+    2.05
 }
 
 pub fn wait_stdin_ready(timeout_ms: i32) -> bool {
@@ -135,27 +158,77 @@ impl ColorMode {
     }
 }
 
-/// Официальные темы из `Desige/kaic-palette.json`: `Carbon (основная)` и `Bone`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Темы KAIC на основе официальной дизайн-системы `Desige/kaic-palette.json`:
+/// канонические `Carbon` и `Bone`, а также инженерные вариации на официальных токенах.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TuiTheme {
     #[default]
     Carbon,
     Bone,
+    KilnEmber,
+    Obsidian,
+    #[serde(alias = "teal-local")]
+    Ceramic,
+    HighContrast,
 }
 
 impl TuiTheme {
+    pub const ALL: &'static [Self] = &[
+        Self::Carbon,
+        Self::Bone,
+        Self::KilnEmber,
+        Self::Obsidian,
+        Self::Ceramic,
+        Self::HighContrast,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Carbon => "carbon",
+            Self::Bone => "bone",
+            Self::KilnEmber => "kiln-ember",
+            Self::Obsidian => "obsidian",
+            Self::Ceramic => "ceramic",
+            Self::HighContrast => "high-contrast",
+        }
+    }
+
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "carbon" | "dark" => Some(Self::Carbon),
+            "carbon" | "dark" | "default" => Some(Self::Carbon),
             "bone" | "light" => Some(Self::Bone),
+            "kiln" | "ember" | "kiln-ember" | "warm" => Some(Self::KilnEmber),
+            "obsidian" | "mono" | "monochrome" => Some(Self::Obsidian),
+            "ceramic" | "warm-ceramic" | "teal" | "teal-local" | "local" => Some(Self::Ceramic),
+            "hc" | "high-contrast" | "contrast" | "aaa" => Some(Self::HighContrast),
             _ => None,
         }
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Bone)
     }
 
     pub fn label_ru(self) -> &'static str {
         match self {
             Self::Carbon => "Carbon (основная тёмная)",
-            Self::Bone => "Bone (светлая)",
+            Self::Bone => "Bone (официальная светлая)",
+            Self::KilnEmber => "Kiln Ember (тёплый обжиг)",
+            Self::Obsidian => "Obsidian (глубокий монохром)",
+            Self::Ceramic => "Ceramic (тёплая керамика)",
+            Self::HighContrast => "High Contrast (высокий контраст)",
+        }
+    }
+
+    pub fn description_ru(self) -> &'static str {
+        match self {
+            Self::Carbon => "Каноническая тёмная палитра #0B0B0C + kiln-500 #D2602C",
+            Self::Bone => "Каноническая светлая бумага #F4F1EC + kiln-500 #D2602C",
+            Self::KilnEmber => "Тёплый графит с мягким янтарно-терракотовым акцентом #E8784A",
+            Self::Obsidian => "Максимально спокойный чёрный фон для долгой работы с кодом",
+            Self::Ceramic => "Тёмная база Carbon с мягким керамическим акцентом #F0C9AE",
+            Self::HighContrast => "Усиленный контраст AAA для яркого освещения и проекторов",
         }
     }
 }
@@ -193,6 +266,10 @@ pub struct ThemeTokens {
 struct PaletteStore {
     carbon: ThemeTokens,
     bone: ThemeTokens,
+    kiln_ember: ThemeTokens,
+    obsidian: ThemeTokens,
+    ceramic: ThemeTokens,
+    high_contrast: ThemeTokens,
 }
 
 fn parse_hex_rgb(hex: &str) -> Rgb {
@@ -248,14 +325,120 @@ pub fn theme_tokens(theme: TuiTheme) -> &'static ThemeTokens {
     let store = STORE.get_or_init(|| {
         let v: Value =
             serde_json::from_str(PALETTE_JSON).expect("Некорректный JSON kaic-palette.json");
+        let carbon = load_theme_tokens(&v, "dark");
+        let bone = load_theme_tokens(&v, "light");
+
+        let mut kiln_ember = carbon;
+        kiln_ember.surface_0 = (0x10, 0x0D, 0x0C);
+        kiln_ember.surface_1 = (0x19, 0x14, 0x12);
+        kiln_ember.surface_2 = (0x24, 0x1C, 0x18);
+        kiln_ember.line = (0x3D, 0x2C, 0x24);
+        kiln_ember.brand = carbon.brand_text;
+        kiln_ember.selection = (0x3A, 0x21, 0x14);
+
+        let mut obsidian = carbon;
+        obsidian.surface_0 = (0x06, 0x06, 0x07);
+        obsidian.surface_1 = (0x0E, 0x0E, 0x10);
+        obsidian.surface_2 = (0x16, 0x16, 0x19);
+        obsidian.line = (0x24, 0x24, 0x29);
+        obsidian.ink = (0xF7, 0xF5, 0xF0);
+        obsidian.ink_muted = (0x96, 0x95, 0x92);
+        obsidian.selection = (0x26, 0x20, 0x1D);
+
+        let mut ceramic = carbon;
+        ceramic.surface_0 = (0x0E, 0x0C, 0x0B);
+        ceramic.surface_1 = (0x17, 0x14, 0x12);
+        ceramic.surface_2 = (0x22, 0x1D, 0x1A);
+        ceramic.line = (0x36, 0x2D, 0x27);
+        ceramic.brand = carbon.brand;
+        ceramic.brand_text = carbon.ceramic_200;
+        ceramic.brand_fill = carbon.brand;
+        ceramic.selection = carbon.selection;
+
+        let mut high_contrast = carbon;
+        high_contrast.surface_0 = (0x00, 0x00, 0x00);
+        high_contrast.surface_1 = (0x0A, 0x0A, 0x0C);
+        high_contrast.surface_2 = (0x14, 0x14, 0x18);
+        high_contrast.line = (0x5A, 0x5A, 0x64);
+        high_contrast.line_strong = (0xA8, 0xA8, 0xB4);
+        high_contrast.ink = (0xFF, 0xFF, 0xFF);
+        high_contrast.ink_muted = (0xD2, 0xD0, 0xCC);
+        high_contrast.brand = (0xFF, 0x7A, 0x3D);
+        high_contrast.brand_text = (0xFF, 0x98, 0x66);
+        high_contrast.brand_fill = (0xFF, 0x7A, 0x3D);
+        high_contrast.selection = (0x4D, 0x26, 0x10);
+        high_contrast.signal_ok = (0x6E, 0xE7, 0x9A);
+        high_contrast.signal_error = (0xFF, 0x6B, 0x6B);
+
         PaletteStore {
-            carbon: load_theme_tokens(&v, "dark"),
-            bone: load_theme_tokens(&v, "light"),
+            carbon,
+            bone,
+            kiln_ember,
+            obsidian,
+            ceramic,
+            high_contrast,
         }
     });
     match theme {
         TuiTheme::Carbon => &store.carbon,
         TuiTheme::Bone => &store.bone,
+        TuiTheme::KilnEmber => &store.kiln_ember,
+        TuiTheme::Obsidian => &store.obsidian,
+        TuiTheme::Ceramic => &store.ceramic,
+        TuiTheme::HighContrast => &store.high_contrast,
+    }
+}
+
+/// Тёплый акцент KAIC без синих/голубых оттенков (`#F0C9AE` на тёмном, `#A8431B` на светлом).
+fn warm_ceramic_fg(t: &ThemeTokens) -> Rgb {
+    if t.surface_0.0 > 180 {
+        t.brand_text
+    } else {
+        t.ceramic_200
+    }
+}
+
+/// Строит компактную 4-цветную полоску-образец палитры (`████`, 4 колонки) для предпросмотра темы.
+pub fn theme_swatch_bar(theme: TuiTheme, mode: ColorMode) -> String {
+    if mode == ColorMode::Plain {
+        return "[##]".to_string();
+    }
+    let t = theme_tokens(theme);
+    match mode {
+        ColorMode::TrueColor => {
+            let block = |(r, g, b): Rgb| format!("\x1b[38;2;{r};{g};{b}m█\x1b[0m");
+            format!(
+                "{}{}{}{}",
+                block(t.surface_2),
+                block(t.brand),
+                block(t.ceramic_200),
+                block(t.ink)
+            )
+        }
+        ColorMode::Ansi16 => "\x1b[37m█\x1b[33m█\x1b[33m█\x1b[97m█\x1b[0m".to_string(),
+        ColorMode::Plain => "[##]".to_string(),
+    }
+}
+
+/// Окрашивает текст произвольной парой RGB (или только fg), сохраняя сплошной фон выделенной строки.
+pub fn style_rgb(
+    fg: Rgb,
+    bg: Option<Rgb>,
+    bold: bool,
+    mode: ColorMode,
+    ansi16_fallback: &'static str,
+    text: &str,
+) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    match mode {
+        ColorMode::Plain => text.to_string(),
+        ColorMode::TrueColor => match bg {
+            Some(b) => format!("{}{text}\x1b[0m", fg_bg_seq(fg, b, bold)),
+            None => format!("{}{text}\x1b[0m", fg_seq(fg, bold)),
+        },
+        ColorMode::Ansi16 => format!("{ansi16_fallback}{text}\x1b[0m"),
     }
 }
 
@@ -282,9 +465,19 @@ pub enum StyleRole {
     CeramicTrail,
     /// Выделенная строка попапа/автодополнения (`selection` `#2D1A10` / `#F0C9AE`).
     PopupSelected,
-    /// Локальная модель (`model-local` `#5FC2B0` / `#1A6E61`: данные не покидают машину).
+    /// Плашка `LOCAL-FIRST` (`ceramic-200` / `kiln-deep` на `surface-2`, без синих оттенков).
+    LocalBadge,
+    /// Плашка внешнего провайдера (`ink-muted` на `surface-2`, без синих оттенков).
+    CloudBadge,
+    /// Плашка `PURE RUST` (`brand-text` на `surface-2`, как в `Desige/kaic-architecture.svg`).
+    BrandOutlineBadge,
+    /// Плашка Axis 2 / предупреждения (`signal-warn` на `surface-2`).
+    WarnBadge,
+    /// Фон строки кода (`ink` на `surface-1`).
+    CodeSurface,
+    /// Локальная модель (`ceramic-200` / `kiln-deep` в тёплой керамической палитре KAIC).
     ModelLocal,
-    /// Облачная/сетевая модель (`model-cloud` `#8FB4F2` / `#2F5FC0`).
+    /// Внешняя/облачная модель (`ink-muted` без синих оттенков).
     ModelCloud,
     /// Цвет агента 1..4 из `kaic-palette.json` (`agent-1..agent-4`).
     Agent(u8),
@@ -313,7 +506,25 @@ pub enum StyleRole {
     NumberLit,
     DiffAdd,
     DiffDel,
+    DiffAddLine,
+    DiffDelLine,
     DiffHunk,
+}
+
+fn diff_add_bg(t: &ThemeTokens) -> Rgb {
+    if t.surface_0.0 > 180 {
+        (0xDC, 0xEF, 0xE2)
+    } else {
+        (0x13, 0x26, 0x1B)
+    }
+}
+
+fn diff_del_bg(t: &ThemeTokens) -> Rgb {
+    if t.surface_0.0 > 180 {
+        (0xF5, 0xD8, 0xD7)
+    } else {
+        (0x2B, 0x15, 0x17)
+    }
 }
 
 fn fg_seq((r, g, b): Rgb, bold: bool) -> String {
@@ -345,14 +556,21 @@ impl StyleRole {
             Self::BrandText | Self::Keyword => fg_seq(t.brand_text, true),
             Self::CeramicTrail => fg_seq(t.ceramic_200, false),
             Self::PopupSelected => fg_bg_seq(t.ink, t.selection, true),
-            Self::ModelLocal | Self::NumberLit | Self::DiffHunk => fg_seq(t.model_local, false),
-            Self::ModelCloud => fg_seq(t.model_cloud, false),
+            Self::LocalBadge => fg_bg_seq(warm_ceramic_fg(t), t.surface_2, true),
+            Self::CloudBadge => fg_bg_seq(t.ink_muted, t.surface_2, false),
+            Self::BrandOutlineBadge => fg_bg_seq(t.brand_text, t.surface_2, true),
+            Self::WarnBadge => fg_bg_seq(t.signal_warn, t.surface_2, true),
+            Self::CodeSurface => fg_bg_seq(t.ink, t.surface_1, false),
+            Self::ModelLocal | Self::NumberLit | Self::DiffHunk => {
+                fg_seq(warm_ceramic_fg(t), false)
+            }
+            Self::ModelCloud => fg_seq(t.ink_muted, false),
             Self::Agent(slot) => {
                 let c = match slot % 4 {
-                    0 => t.agent_1,
-                    1 => t.agent_2,
-                    2 => t.agent_3,
-                    _ => t.agent_4,
+                    0 => t.brand_text,
+                    1 => warm_ceramic_fg(t),
+                    2 => t.signal_warn,
+                    _ => t.brand,
                 };
                 fg_seq(c, true)
             }
@@ -360,6 +578,8 @@ impl StyleRole {
             Self::Muted => fg_seq(t.ink_muted, false),
             Self::Ok | Self::StringLit | Self::DiffAdd => fg_seq(t.signal_ok, false),
             Self::Err | Self::DiffDel => fg_seq(t.signal_error, false),
+            Self::DiffAddLine => fg_bg_seq(t.signal_ok, diff_add_bg(t), false),
+            Self::DiffDelLine => fg_bg_seq(t.signal_error, diff_del_bg(t), false),
             Self::Warn => fg_seq(t.signal_warn, true),
             Self::Notify => fg_seq(t.notify, false),
             Self::Border => fg_seq(t.line, false),
@@ -370,26 +590,30 @@ impl StyleRole {
 
     fn ansi16_seq(self) -> &'static str {
         match self {
-            Self::Surface0 | Self::Ink => "\x1b[0m",
+            Self::Surface0 | Self::Ink | Self::CodeSurface => "\x1b[0m",
             Self::HeaderBar | Self::FooterBar => "\x1b[7m",
             Self::CardSurface | Self::Keycap => "\x1b[2m",
             Self::BrandBadge => "\x1b[1;30;43m",
             Self::PopupSelected => "\x1b[1;7m",
-            Self::Brand | Self::BrandText | Self::Warn | Self::Notify | Self::Keyword => {
-                "\x1b[1;33m"
-            }
+            Self::Brand
+            | Self::BrandText
+            | Self::BrandOutlineBadge
+            | Self::Warn
+            | Self::WarnBadge
+            | Self::Notify
+            | Self::Keyword => "\x1b[1;33m",
             Self::CeramicTrail => "\x1b[37m",
-            Self::ModelLocal | Self::NumberLit | Self::DiffHunk => "\x1b[36m",
-            Self::ModelCloud => "\x1b[34m",
+            Self::LocalBadge | Self::ModelLocal | Self::NumberLit | Self::DiffHunk => "\x1b[33m",
+            Self::CloudBadge | Self::ModelCloud => "\x1b[2m",
             Self::Agent(slot) => match slot % 4 {
                 0 => "\x1b[1;33m",
-                1 => "\x1b[1;36m",
+                1 => "\x1b[37m",
                 2 => "\x1b[33m",
-                _ => "\x1b[1;34m",
+                _ => "\x1b[1;37m",
             },
             Self::Muted | Self::Border | Self::BorderStrong | Self::Comment => "\x1b[2m",
-            Self::Ok | Self::StringLit | Self::DiffAdd => "\x1b[32m",
-            Self::Err | Self::DiffDel => "\x1b[31m",
+            Self::Ok | Self::StringLit | Self::DiffAdd | Self::DiffAddLine => "\x1b[32m",
+            Self::Err | Self::DiffDel | Self::DiffDelLine => "\x1b[31m",
             Self::LiveDanger => "\x1b[1;30;41m",
         }
     }

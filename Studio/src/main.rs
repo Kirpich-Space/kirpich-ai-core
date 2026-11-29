@@ -1,15 +1,18 @@
 use kaic_studio::{
     agent::{
         AgentLimits, AgentPolicy, AgentRunResult, AgentStreamEvent, AnthropicApiBackend,
-        ApprovalGate, CodexCliConfig, ExecPolicy, ManagedServerBackend, OllamaBackend,
-        OpenAiCompatBackend, ProviderKind, WorkspaceGuard, probe_providers,
-        run_agent_with_policies, run_agy_cli, run_claude_cli, run_codex_cli,
+        ApprovalGate, ExecPolicy, ManagedServerBackend, OllamaBackend, OpenAiCompatBackend,
+        ProviderKind, WorkspaceGuard, normalize_cli_model_arg, probe_providers,
+        run_agent_with_policies,
     },
-    kaic::Secret,
-    llama::ManagedServer,
+    llama::{ComputeDevice, ManagedServer},
     network::Cancel,
     service, storage,
-    tui::{TuiConfig, term::ColorMode},
+    tui::{
+        TuiConfig,
+        logo::LogoMode,
+        term::{ColorMode, TuiTheme},
+    },
 };
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -55,6 +58,10 @@ struct TuiCliArgs {
     dynamic_interaction: bool,
     resume_session: Option<String>,
     no_color: bool,
+    theme: Option<TuiTheme>,
+    logo: Option<LogoMode>,
+    device: Option<ComputeDevice>,
+    explicit_model_cli: bool,
 }
 
 impl Default for TuiCliArgs {
@@ -71,6 +78,10 @@ impl Default for TuiCliArgs {
             dynamic_interaction: false,
             resume_session: None,
             no_color: false,
+            theme: None,
+            logo: None,
+            device: None,
+            explicit_model_cli: false,
         }
     }
 }
@@ -83,6 +94,7 @@ struct AgentCliArgs {
     exec_policy: ExecPolicy,
     provider: ProviderKind,
     endpoint: String,
+    device: ComputeDevice,
     allow_external: bool,
     dynamic_interaction: bool,
     task: String,
@@ -171,6 +183,7 @@ fn parse_cli_with_display(args: &[String], has_display: bool) -> anyhow::Result<
 fn parse_tui_args(args: &[String]) -> anyhow::Result<TuiCliArgs> {
     let mut cfg = TuiCliArgs::default();
     let mut exec_explicit: Option<ExecPolicy> = None;
+    let mut model_explicit = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -194,6 +207,7 @@ fn parse_tui_args(args: &[String]) -> anyhow::Result<TuiCliArgs> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("Укажите провайдер после --provider"))?;
                 cfg.provider = ProviderKind::parse_str(raw)?;
+                cfg.explicit_model_cli = true;
             }
             "--model" | "-m" => {
                 i += 1;
@@ -201,6 +215,8 @@ fn parse_tui_args(args: &[String]) -> anyhow::Result<TuiCliArgs> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("Укажите модель после --model"))?
                     .clone();
+                cfg.explicit_model_cli = true;
+                model_explicit = true;
             }
             "--endpoint" => {
                 i += 1;
@@ -224,6 +240,7 @@ fn parse_tui_args(args: &[String]) -> anyhow::Result<TuiCliArgs> {
                 exec_explicit = Some(ExecPolicy::parse_str(raw)?);
             }
             "--allow-external" => cfg.allow_external = true,
+            "--no-external" => cfg.allow_external = false,
             "--dynamic-interaction" => cfg.dynamic_interaction = true,
             "--resume" => {
                 i += 1;
@@ -234,13 +251,53 @@ fn parse_tui_args(args: &[String]) -> anyhow::Result<TuiCliArgs> {
                 );
             }
             "--no-color" => cfg.no_color = true,
+            "--theme" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите тему после --theme"))?;
+                cfg.theme = Some(TuiTheme::parse_str(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Неизвестная тема «{raw}». Доступны: carbon, bone, kiln-ember, obsidian, teal-local, high-contrast"
+                    )
+                })?);
+            }
+            "--logo" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите режим после --logo"))?;
+                cfg.logo = Some(LogoMode::parse_str(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Неизвестный режим логотипа «{raw}». Доступны: auto, kitty, iterm2, halfblock, compact, off"
+                    )
+                })?);
+            }
+            "--device" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите режим после --device"))?;
+                cfg.device = Some(ComputeDevice::parse_str(raw).ok_or_else(|| {
+                    anyhow::anyhow!("Неизвестный режим --device «{raw}». Доступны: auto, cpu, gpu")
+                })?);
+            }
             other => anyhow::bail!("Неизвестный параметр TUI: {other}"),
         }
         i += 1;
     }
+    if !model_explicit {
+        match cfg.provider {
+            ProviderKind::CodexCli => cfg.model = "codex-auto".into(),
+            ProviderKind::ClaudeCli => cfg.model = "claude-auto".into(),
+            ProviderKind::AgyCli => cfg.model = "agy-auto".into(),
+            _ => {}
+        }
+    }
     cfg.exec_policy = exec_explicit.unwrap_or(match cfg.policy {
         AgentPolicy::ReadOnly => ExecPolicy::SafeInspectOnly,
         AgentPolicy::ApprovalRequired | AgentPolicy::WorkspaceWrite => ExecPolicy::ConfirmUserCode,
+        AgentPolicy::FullAccess => ExecPolicy::Unrestricted,
     });
     Ok(cfg)
 }
@@ -252,6 +309,7 @@ fn parse_agent_args(args: &[String]) -> anyhow::Result<AgentCliArgs> {
     let mut exec_policy: Option<ExecPolicy> = None;
     let mut provider = ProviderKind::LocalLlama;
     let mut endpoint = String::new();
+    let mut device = ComputeDevice::from_env();
     let mut allow_external = false;
     let mut dynamic_interaction = false;
     let mut ndjson = false;
@@ -305,7 +363,17 @@ fn parse_agent_args(args: &[String]) -> anyhow::Result<AgentCliArgs> {
                     .ok_or_else(|| anyhow::anyhow!("Укажите URL после --endpoint"))?
                     .clone();
             }
+            "--device" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите режим после --device"))?;
+                device = ComputeDevice::parse_str(raw).ok_or_else(|| {
+                    anyhow::anyhow!("Неизвестный режим --device «{raw}». Доступны: auto, cpu, gpu")
+                })?;
+            }
             "--allow-external" => allow_external = true,
+            "--no-external" => allow_external = false,
             "--dynamic-interaction" => dynamic_interaction = true,
             "--json" => ndjson = true,
             "--task" | "-t" => {
@@ -332,6 +400,7 @@ fn parse_agent_args(args: &[String]) -> anyhow::Result<AgentCliArgs> {
     let resolved_exec = exec_policy.unwrap_or(match policy {
         AgentPolicy::ReadOnly => ExecPolicy::SafeInspectOnly,
         AgentPolicy::ApprovalRequired | AgentPolicy::WorkspaceWrite => ExecPolicy::ConfirmUserCode,
+        AgentPolicy::FullAccess => ExecPolicy::Unrestricted,
     });
     Ok(AgentCliArgs {
         workspace: ws,
@@ -340,6 +409,7 @@ fn parse_agent_args(args: &[String]) -> anyhow::Result<AgentCliArgs> {
         exec_policy: resolved_exec,
         provider,
         endpoint,
+        device,
         allow_external,
         dynamic_interaction,
         task,
@@ -354,7 +424,7 @@ fn print_help() {
 Команды:\n\
   kaic-studio tui [--workspace <каталог>] [--provider <...>] [--model <...>] [опции]\n\
       Интерактивный нативный терминальный интерфейс (TUI: TrueColor / SSH / TTY / --no-color).\n\
-      Опции: --data-dir, --endpoint, --policy, --exec-policy, --allow-external, --dynamic-interaction, --resume <id>.\n\
+      Опции: --data-dir, --endpoint, --device <auto|cpu|gpu>, --policy, --exec-policy, --allow-external, --dynamic-interaction, --resume <id>, --theme <имя>, --logo <режим>, --no-color.\n\
   kaic-studio [gui] [--data-dir <каталог>]\n\
       Открыть нативное окно GUI (eframe/egui). При отсутствии DISPLAY/WAYLAND_DISPLAY открывается TUI.\n\
   kaic-studio agent run --workspace <каталог> --task <текст> [опции]\n\
@@ -364,6 +434,7 @@ fn print_help() {
                                                Провайдер (по умолчанию local)\n\
         --model <алиас|gguf|имя>               Модель (по умолчанию gemma26)\n\
         --endpoint <url>                       Endpoint для ollama/openai/anthropic\n\
+        --device <auto|cpu|gpu>                Устройство для local GGUF (или KAIC_DEVICE=cpu)\n\
         --policy <read-only|approval-required|workspace-write>\n\
                                                Файловая политика (kernel openat O_NOFOLLOW)\n\
         --exec-policy <disabled|safe-inspect|confirm-user-code|allow-builds>\n\
@@ -402,18 +473,6 @@ fn emit_ndjson(ev: &AgentStreamEvent) {
     println!("{payload}");
 }
 
-fn env_secret_cli(names: &[&str]) -> Option<Secret> {
-    for name in names {
-        if let Ok(v) = std::env::var(name) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(Secret::new(trimmed.to_string()));
-            }
-        }
-    }
-    None
-}
-
 fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
     WorkspaceGuard::new(&cfg.workspace)?;
     let start = Instant::now();
@@ -422,7 +481,7 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
         .build()?;
     let cancel = Cancel::default();
     let ndjson = cfg.ndjson;
-    let limits = AgentLimits {
+    let mut limits = AgentLimits {
         dynamic_interaction_enabled: cfg.dynamic_interaction,
         ..AgentLimits::default()
     };
@@ -433,9 +492,11 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
     };
     let result: anyhow::Result<AgentRunResult> = match cfg.provider {
         ProviderKind::LocalLlama => rt.block_on(async {
-            let (models, _) = kaic_studio::catalog::discover(std::path::Path::new(
-                kaic_studio::catalog::MODEL_ROOT,
-            ));
+            let (models, _) = kaic_studio::catalog::discover_with_workspace(
+                std::path::Path::new(kaic_studio::catalog::MODEL_ROOT),
+                storage::data_dir().ok().as_deref(),
+                Some(&cfg.workspace),
+            );
             let model = models
                 .iter()
                 .find(|m| {
@@ -446,7 +507,21 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
                             || m.filename == cfg.model)
                 })
                 .ok_or_else(|| anyhow::anyhow!("Проверенная модель «{}» не найдена", cfg.model))?;
-            let mut server = ManagedServer::start(model, 0, &cancel).await?;
+            let override_ctx = if kaic_studio::catalog::live_profile(&model.repo)
+                .map(|p| p.context)
+                .unwrap_or(4096)
+                < 8192
+            {
+                8192
+            } else {
+                0
+            };
+            let mut server =
+                ManagedServer::start_with_device(model, override_ctx, cfg.device, &cancel, |st| {
+                    emit(AgentStreamEvent::Status(st))
+                })
+                .await?;
+            limits.max_context_tokens = server.profile.context as usize;
             let label = model.alias().to_string();
             let mut backend = ManagedServerBackend::new(&mut server, label);
             let gate = ApprovalGate::deny_all();
@@ -490,7 +565,11 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
             if cfg.endpoint.trim().is_empty() {
                 anyhow::bail!("Для openai-совместимого провайдера обязателен --endpoint <url>");
             }
-            let api_key = env_secret_cli(&["KAIC_OPENAI_API_KEY", "OPENAI_API_KEY"]);
+            let api_key = kaic_studio::agent::resolve_api_key_for_endpoint(
+                ProviderKind::OpenAiCompat,
+                &cfg.endpoint,
+                storage::data_dir().ok().as_deref(),
+            );
             let mut backend = OpenAiCompatBackend::new(
                 cfg.endpoint.trim(),
                 cfg.model.clone(),
@@ -518,10 +597,14 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
             } else {
                 cfg.endpoint.trim()
             };
-            let api_key = env_secret_cli(&["KAIC_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"])
-                .unwrap_or_default();
+            let api_key = kaic_studio::agent::resolve_api_key_for_endpoint(
+                ProviderKind::AnthropicApi,
+                ep,
+                storage::data_dir().ok().as_deref(),
+            )
+            .unwrap_or_default();
             let model_id = if cfg.model == "gemma26" {
-                "claude-sonnet-4-5".to_string()
+                "claude-sonnet-5-5".to_string()
             } else {
                 cfg.model.clone()
             };
@@ -542,26 +625,29 @@ fn run_agent_cli(cfg: AgentCliArgs) -> anyhow::Result<()> {
             .await
         }),
         ProviderKind::CodexCli | ProviderKind::ClaudeCli | ProviderKind::AgyCli => {
-            let cli_cfg = CodexCliConfig {
-                workspace: cfg.workspace.clone(),
-                prompt: cfg.task.clone(),
-                policy: cfg.policy,
-                external_consent: cfg.allow_external,
-                model: (cfg.model != "gemma26").then(|| cfg.model.clone()),
-            };
-            let gate = ApprovalGate::deny_all();
-            match cfg.provider {
-                ProviderKind::CodexCli => {
-                    rt.block_on(run_codex_cli(cli_cfg, &cancel, &gate, &mut emit))
-                }
-                ProviderKind::ClaudeCli => {
-                    rt.block_on(run_claude_cli(cli_cfg, &cancel, &gate, &mut emit))
-                }
-                ProviderKind::AgyCli => {
-                    rt.block_on(run_agy_cli(cli_cfg, &cancel, &gate, &mut emit))
-                }
-                _ => unreachable!(),
-            }
+            rt.block_on(async {
+                let mut backend = kaic_studio::agent::CliModelBackend::new(
+                    cfg.provider,
+                    normalize_cli_model_arg(cfg.provider, &cfg.model),
+                    kaic_studio::agent::ReasoningEffort::Auto,
+                    cfg.workspace.clone(),
+                    cfg.allow_external,
+                )?;
+                let gate = ApprovalGate::deny_all();
+                run_agent_with_policies(
+                    &mut backend,
+                    &cfg.workspace,
+                    &cfg.task,
+                    &[],
+                    cfg.policy,
+                    cfg.exec_policy,
+                    limits,
+                    &cancel,
+                    &gate,
+                    &mut emit,
+                )
+                .await
+            })
         }
     };
 
@@ -660,9 +746,10 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         CliAction::Models { json: as_json } => {
-            let (models, warnings) = kaic_studio::catalog::discover(std::path::Path::new(
-                kaic_studio::catalog::MODEL_ROOT,
-            ));
+            let (models, warnings) = kaic_studio::catalog::discover_with_hf(
+                std::path::Path::new(kaic_studio::catalog::MODEL_ROOT),
+                storage::data_dir().ok().as_deref(),
+            );
             for warning in warnings {
                 eprintln!("{warning}");
             }
@@ -745,6 +832,10 @@ fn run() -> anyhow::Result<()> {
                 dynamic_interaction: cfg.dynamic_interaction,
                 resume_session: cfg.resume_session,
                 color_override: cfg.no_color.then_some(ColorMode::Plain),
+                theme_override: cfg.theme,
+                logo_override: cfg.logo,
+                device_override: cfg.device,
+                explicit_model_cli: cfg.explicit_model_cli,
             })
         }
         CliAction::Gui { data_dir } => {
@@ -871,5 +962,27 @@ mod cli_tests {
         }
         // Missing workspace must error
         assert!(parse_cli(&s(&["agent", "run", "--task", "x"])).is_err());
+
+        // --device flag parsing for tui and agent run
+        match parse_cli(&s(&["tui", "--device", "cpu"])).unwrap() {
+            CliAction::Tui(t) => assert_eq!(t.device, Some(ComputeDevice::Cpu)),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_cli(&s(&[
+            "agent",
+            "run",
+            "--workspace",
+            "/tmp/ws",
+            "--device",
+            "gpu",
+            "--task",
+            "Check",
+        ]))
+        .unwrap()
+        {
+            CliAction::AgentRun(a) => assert_eq!(a.device, ComputeDevice::GpuOnly),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(parse_cli(&s(&["tui", "--device", "npu"])).is_err());
     }
 }

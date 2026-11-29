@@ -293,23 +293,52 @@ impl Model {
         }
     }
     pub fn display_name(&self) -> String {
-        let family = match self.repo.as_str() {
-            GEMMA => "Gemma 4 · 26B A4B",
-            GLM => "GLM 4.7 Flash · 30B",
-            _ => self
+        let low_repo = self.repo.to_ascii_lowercase();
+        let low_file = self.filename.to_ascii_lowercase();
+        let family = if self.repo == GEMMA {
+            "Gemma 4 · 26B A4B".to_string()
+        } else if self.repo == GLM {
+            "GLM 4.7 Flash · 30B".to_string()
+        } else if self.repo == "ibm-granite/granite-4.0-h-tiny-GGUF" {
+            "Granite 4.0 H Tiny".to_string()
+        } else if self.repo == "ibm-granite/granite-4.0-h-small-GGUF" {
+            "Granite 4.0 H Small".to_string()
+        } else if self.repo == "ibm-granite/granite-4.2-30b-GGUF" {
+            "Granite 4.2 · 30B".to_string()
+        } else if low_repo.contains("klinker") || low_file.contains("klinker") {
+            "Klinker V1 · 2B".to_string()
+        } else if low_repo.contains("gpt-oss-20b") || low_file.contains("gpt-oss-20b") {
+            "GPT-OSS · 20B".to_string()
+        } else if low_repo.contains("gpt-oss-120b") || low_file.contains("gpt-oss-120b") {
+            "GPT-OSS · 120B".to_string()
+        } else {
+            let tail = self
                 .repo
                 .rsplit('/')
                 .next()
                 .unwrap_or(&self.repo)
-                .trim_end_matches("-GGUF"),
+                .trim_end_matches("-GGUF")
+                .trim_end_matches("-gguf");
+            tail.strip_prefix("bartowski_")
+                .or_else(|| tail.strip_prefix("nvidia_"))
+                .or_else(|| tail.strip_prefix("ai21labs_"))
+                .unwrap_or(tail)
+                .replace('_', " ")
         };
+
         let stem = self
             .filename
             .trim_end_matches(".gguf")
             .trim_end_matches(".safetensors");
-        let quant = stem.rfind('Q').map(|i| &stem[i..]).unwrap_or("");
+        let quant = [
+            "-UD-Q", "_UD-Q", "-IQ", "_IQ", "-MXFP4", "_MXFP4", "-Q", "_Q", "-BF16", "-F16",
+        ]
+        .iter()
+        .filter_map(|marker| stem.rfind(marker).map(|i| stem[i + 1..].to_string()))
+        .next()
+        .unwrap_or_default();
         if quant.is_empty() {
-            family.to_string()
+            family
         } else {
             format!("{family} · {quant}")
         }
@@ -381,6 +410,168 @@ pub fn discover(root: &Path) -> (Vec<Model>, Vec<String>) {
     }
     (models, warnings)
 }
+
+fn scan_standalone_text_gguf(dir: &Path, max_depth: usize, models: &mut Vec<Model>) {
+    scan_standalone_text_gguf_min_bytes(dir, max_depth, 1_000_000, models);
+}
+
+fn scan_standalone_text_gguf_min_bytes(
+    dir: &Path,
+    max_depth: usize,
+    min_bytes: u64,
+    models: &mut Vec<Model>,
+) {
+    let mut found = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() && depth < max_depth {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with('.') {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() || meta.len() < min_bytes {
+                continue;
+            }
+            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("gguf") {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.contains(".part") || fname.contains(".range") || is_auxiliary_encoder(&fname) {
+                continue;
+            }
+            let stem = fname.trim_end_matches(".gguf").trim_end_matches(".GGUF");
+            let parent_tag = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty() && s != "LLMs" && s != "models")
+                .unwrap_or_else(|| "local".into());
+            let repo = format!("{parent_tag}/{stem}");
+            if classify_model(&repo, &fname) != ModelKind::Text {
+                continue;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let already = models.iter().any(|existing| {
+                existing.path == p || fs::canonicalize(&existing.path).ok().as_ref() == Some(&canon)
+            }) || found.iter().any(|existing: &Model| {
+                existing.path == p || fs::canonicalize(&existing.path).ok().as_ref() == Some(&canon)
+            });
+            if !already {
+                found.push(Model {
+                    repo,
+                    filename: fname,
+                    path: p,
+                    size: meta.len(),
+                    sha256: String::new(),
+                    status: "verified-local".into(),
+                    generation_tps: None,
+                    meets_10_tps: None,
+                    chat_exit: None,
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.filename.cmp(&b.filename));
+    models.extend(found);
+}
+
+fn collect_llms_dirs(workspace: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(ws) = workspace {
+        candidates.push(ws.join("LLMs"));
+        if let Some(parent) = ws.parent() {
+            candidates.push(parent.join("LLMs"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("LLMs"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("LLMs"));
+        }
+    }
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(repo_root.join("LLMs"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("LLMs"));
+        candidates.push(h.join(".local/share/kaic-studio/LLMs"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let llms = dir.join("LLMs");
+                if llms.is_dir() {
+                    candidates.push(llms);
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for c in candidates {
+        if !c.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
+        if !unique
+            .iter()
+            .any(|u| fs::canonicalize(u).ok().as_ref() == Some(&canon) || u == &c)
+        {
+            unique.push(c);
+        }
+    }
+    unique
+}
+
+/// Загружает модели из локального каталога `root`, объединяет с проверенными загрузками из HF (`hf-jobs.json`),
+/// подхватывает автономные текстовые `.gguf` из `root`, папки `LLMs/` в корне проекта/workspace
+/// и из `KAIC_EXTRA_MODELS_DIR` (если задан).
+pub fn discover_with_hf(root: &Path, data_dir: Option<&Path>) -> (Vec<Model>, Vec<String>) {
+    discover_with_workspace(root, data_dir, None)
+}
+
+pub fn discover_with_workspace(
+    root: &Path,
+    data_dir: Option<&Path>,
+    workspace: Option<&Path>,
+) -> (Vec<Model>, Vec<String>) {
+    let (mut models, warnings) = discover(root);
+    if let Some(d) = data_dir {
+        for m in crate::desktop::hf::registered(d) {
+            if !models.iter().any(|existing| existing.path == m.path) {
+                models.push(m);
+            }
+        }
+    }
+    for llms_dir in collect_llms_dirs(workspace) {
+        scan_standalone_text_gguf(&llms_dir, 2, &mut models);
+    }
+    scan_standalone_text_gguf(root, 0, &mut models);
+    if let Ok(extra) = std::env::var("KAIC_EXTRA_MODELS_DIR")
+        && !extra.trim().is_empty()
+    {
+        scan_standalone_text_gguf(Path::new(extra.trim()), 2, &mut models);
+    }
+    (models, warnings)
+}
+
 pub fn default_model(models: &[Model]) -> Option<&Model> {
     [GEMMA, GLM]
         .iter()
@@ -513,5 +704,48 @@ mod tests {
         let remaining: Vec<Model> =
             crate::storage::load_json(&group_dir.join("progress.json")).unwrap();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn discovers_gguf_weights_in_project_llms_folder_and_subfolders() {
+        let ws = tempfile::tempdir().unwrap();
+        let empty_root = tempfile::tempdir().unwrap();
+        let llms = ws.path().join("LLMs");
+        let sub = llms.join("Qwen");
+        fs::create_dir_all(&sub).unwrap();
+
+        let direct_gguf = llms.join("klinker-v1-2b-Q4_K_M.gguf");
+        let nested_gguf = sub.join("Qwen3-8B-Q4_K_M.gguf");
+        let part_file = llms.join("downloading.gguf.part");
+        let mmproj_file = llms.join("mmproj-model-f16.gguf");
+
+        for p in [&direct_gguf, &nested_gguf, &part_file, &mmproj_file] {
+            let f = fs::File::create(p).unwrap();
+            f.set_len(2 * 1024 * 1024).unwrap();
+        }
+
+        let (models, _warnings) = discover_with_workspace(empty_root.path(), None, Some(ws.path()));
+        let direct = models
+            .iter()
+            .find(|m| m.filename == "klinker-v1-2b-Q4_K_M.gguf")
+            .expect("должен найти .gguf прямо в LLMs/");
+        assert!(direct.loadable());
+        assert_eq!(direct.status, "verified-local");
+
+        let nested = models
+            .iter()
+            .find(|m| m.filename == "Qwen3-8B-Q4_K_M.gguf")
+            .expect("должен найти .gguf в подпапке LLMs/");
+        assert!(nested.loadable());
+        assert_eq!(nested.repo, "Qwen/Qwen3-8B-Q4_K_M");
+
+        assert!(
+            !models.iter().any(|m| m.filename == "downloading.gguf.part"),
+            "незавершённый .part не должен попадать в каталог"
+        );
+        assert!(
+            !models.iter().any(|m| m.filename == "mmproj-model-f16.gguf"),
+            "вспомогательный mmproj не должен попадать как текстовая модель"
+        );
     }
 }

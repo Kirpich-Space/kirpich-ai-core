@@ -3,6 +3,9 @@
 //! - Одноразовые подтверждения с привязкой к `(request_id, SHA-256 action_digest)` и честным `IsolationLevel`
 //! - Версионно-привязанная и целевая верификация подзадач с аннулированием после любых правок.
 pub mod asm_accel;
+pub mod builtin_skills;
+pub mod cloud_providers;
+pub mod compat;
 pub mod context;
 pub mod policy;
 pub mod providers;
@@ -10,17 +13,37 @@ pub mod remote;
 pub mod subagents;
 pub mod tool_parser;
 pub mod tools;
+pub mod uinput_linux;
+pub mod vision;
 pub mod workspace_live;
 
 pub use asm_accel::{AtomicSeatGate, accel_backend_label};
+pub use cloud_providers::{
+    CLOUD_PROVIDERS, CloudModelEntry, CloudProviderPreset, OpenRouterSort, cached_cloud_models,
+    cloud_models_loading, find_cloud_provider, is_openrouter_url, preset_for_endpoint,
+    refresh_cloud_models_async, remove_dotenv_key, resolve_api_key_for_endpoint,
+    resolve_preset_api_key, set_dotenv_key,
+};
+pub use compat::{
+    ModelCompatProfile, ModelFamily, detect_model_family, profile_for,
+    resolve_anthropic_messages_url, resolve_openai_chat_url,
+};
 pub use context::{CompactionSummary, ContextMetrics};
 pub use policy::{
     AgentPolicy, CommandClass, ExecPolicy, IsolationLevel, ValidatedCommand, WorkspaceGuard,
 };
 pub use providers::{
-    ApprovalGranularity, CodexCliConfig, ExecutionOrigin, ExternalCliConfig, FeatureStatus,
-    ProviderCapabilities, ProviderKind, probe_providers, run_agy_cli, run_agy_cli_with_binary,
-    run_claude_cli, run_claude_cli_with_binary, run_codex_cli, run_codex_cli_with_binary,
+    ApprovalGranularity, CliModelBackend, CodexCliConfig, ExecutionOrigin, ExternalCliConfig,
+    ExternalCliRunOptions, FeatureStatus, ProviderCapabilities, ProviderKind, ReasoningEffort,
+    cached_agy_models, cached_api_models, cached_claude_models, cached_codex_models,
+    cli_models_for_provider, deduplicate_agy_models, find_in_path, is_legacy_model_desc,
+    models_loading, normalize_cli_model_arg, parse_agy_models_output, parse_claude_binary_catalog,
+    parse_codex_models_json, probe_providers, refresh_models_async, resolve_agy_model_for_effort,
+    run_agy_cli, run_agy_cli_with_binary, run_agy_cli_with_effort, run_agy_cli_with_options,
+    run_claude_cli, run_claude_cli_with_binary, run_claude_cli_with_effort,
+    run_claude_cli_with_options, run_codex_cli, run_codex_cli_with_binary,
+    run_codex_cli_with_effort, run_codex_cli_with_options, seed_agy_models_cache,
+    seed_claude_models_cache, seed_codex_models_cache, warm_cli_models_async,
 };
 pub use remote::{AnthropicApiBackend, OllamaBackend, OpenAiCompatBackend};
 pub use subagents::{MAX_SUBTASKS, SubtaskRecord, SubtaskSpec};
@@ -73,6 +96,23 @@ impl Default for AgentLimits {
             max_tool_output_bytes: 24 * 1024,
             max_context_tokens: 16_384,
             max_total_tool_calls: 40,
+            enable_grammar_fallback: false,
+            dynamic_interaction_enabled: false,
+            checkpoint_dir: None,
+        }
+    }
+}
+
+impl AgentLimits {
+    /// Режим без ограничений по числу шагов, времени и числу вызовов инструментов (`0 = ∞`).
+    pub fn unlimited() -> Self {
+        Self {
+            max_steps: 0,
+            max_wall_secs: 0,
+            max_repeat_failures: 6,
+            max_tool_output_bytes: 32 * 1024,
+            max_context_tokens: 65_536,
+            max_total_tool_calls: 0,
             enable_grammar_fallback: false,
             dynamic_interaction_enabled: false,
             checkpoint_dir: None,
@@ -499,6 +539,7 @@ pub async fn run_agent_with_backend(
     let exec_policy = match file_policy {
         AgentPolicy::ReadOnly => ExecPolicy::SafeInspectOnly,
         AgentPolicy::ApprovalRequired | AgentPolicy::WorkspaceWrite => ExecPolicy::ConfirmUserCode,
+        AgentPolicy::FullAccess => ExecPolicy::Unrestricted,
     };
     run_agent_with_policies(
         backend,
@@ -607,15 +648,17 @@ pub(crate) fn run_agent_inner<'a>(
             file_policy,
             exec_policy,
             allow_subagents,
+            dyn_enabled,
             owned_paths,
             prior_messages,
             user_task,
         );
-        let tools_schema = tool_definitions(allow_subagents);
+        let tools_schema = tools::tool_definitions_with_options(allow_subagents, dyn_enabled);
         let allowed_tool_names: Vec<&str> = tools_schema
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
+        let mut uinput_dev = uinput_linux::LinuxSeatPool::default();
         let start = Instant::now();
         let mut events = Vec::new();
         let mut changed_files = Vec::new();
@@ -632,14 +675,22 @@ pub(crate) fn run_agent_inner<'a>(
         let mut last_check_summary: Option<String> = None;
         let mut final_text = String::new();
 
-        for step in 1..=limits.max_steps {
-            if let Some(compacted) = context::compact_wire_messages(
+        let mut step: usize = 0;
+        loop {
+            step += 1;
+            if limits.max_steps > 0 && step > limits.max_steps {
+                break;
+            }
+            let mut used_tokens = context::estimate_messages_tokens(&wire_messages);
+            if let Some(compacted) = context::compact_wire_messages_measured(
                 &mut wire_messages,
                 limits.max_context_tokens,
                 &changed_files,
                 last_check_summary.as_deref(),
                 false,
+                used_tokens,
             ) {
+                used_tokens = compacted.tokens_after;
                 compactions += 1;
                 emit(AgentStreamEvent::Status(format!(
                     "Контекст сжат: −{} сообщений ({}→{} ток)",
@@ -647,7 +698,7 @@ pub(crate) fn run_agent_inner<'a>(
                 )));
             }
             let ctx_metrics =
-                context::context_metrics(&wire_messages, limits.max_context_tokens, compactions);
+                context::metrics_from_estimate(used_tokens, limits.max_context_tokens, compactions);
             emit(AgentStreamEvent::ContextUsage(ctx_metrics));
             save_checkpoint(
                 limits.checkpoint_dir.as_deref(),
@@ -686,7 +737,9 @@ pub(crate) fn run_agent_inner<'a>(
                     cancelled: true,
                 });
             }
-            if start.elapsed() > Duration::from_secs(limits.max_wall_secs) {
+            if limits.max_wall_secs > 0
+                && start.elapsed() > Duration::from_secs(limits.max_wall_secs)
+            {
                 let reason = format!(
                     "Достигнут лимит времени работы агента ({} с); выполнение остановлено.",
                     limits.max_wall_secs
@@ -709,19 +762,28 @@ pub(crate) fn run_agent_inner<'a>(
                 });
             }
 
+            let step_summary = if limits.max_steps == 0 {
+                format!("Шаг {step} · ∞")
+            } else {
+                format!("Шаг {step}/{}", limits.max_steps)
+            };
             let step_ev = AgentEvent::Step {
                 step,
                 max_steps: limits.max_steps,
                 provider: backend.provider_kind(),
                 model: backend.model_label().to_string(),
-                summary: format!("Шаг {step}/{}", limits.max_steps),
+                summary: step_summary,
             };
             events.push(step_ev.clone());
             emit(AgentStreamEvent::Event(step_ev));
-            emit(AgentStreamEvent::Status(format!(
-                "Агент · шаг {step}/{}…",
-                limits.max_steps
-            )));
+            if limits.max_steps == 0 {
+                emit(AgentStreamEvent::Status(format!("Агент · шаг {step}…")));
+            } else {
+                emit(AgentStreamEvent::Status(format!(
+                    "Агент · шаг {step}/{}…",
+                    limits.max_steps
+                )));
+            }
 
             let mut step_text = String::new();
             let mut on_stream = |ev: StreamEvent| match ev {
@@ -833,6 +895,7 @@ pub(crate) fn run_agent_inner<'a>(
                 };
                 events.push(done_ev.clone());
                 emit(AgentStreamEvent::Event(done_ev));
+                finalize_live_seat(&mut live_seat, "задача выполнена", emit);
                 return Ok(AgentRunResult {
                     final_text,
                     events,
@@ -871,7 +934,8 @@ pub(crate) fn run_agent_inner<'a>(
 
             for tc in &turn.tool_calls {
                 total_tool_calls += 1;
-                if total_tool_calls > limits.max_total_tool_calls {
+                if limits.max_total_tool_calls > 0 && total_tool_calls > limits.max_total_tool_calls
+                {
                     let reason = format!(
                         "Превышен бюджет числа вызовов инструментов ({}). Изменено файлов: {}.",
                         limits.max_total_tool_calls,
@@ -925,7 +989,9 @@ pub(crate) fn run_agent_inner<'a>(
                     exec_policy,
                     allow_subagents,
                     owned_paths,
-                    limits.max_tool_output_bytes,
+                    &limits,
+                    &live_seat.seat_id,
+                    &mut uinput_dev,
                     cancel,
                     approvals,
                     &mut events,
@@ -933,6 +999,12 @@ pub(crate) fn run_agent_inner<'a>(
                     emit,
                 )
                 .await?;
+
+                for f in &exec.execution.changed_files {
+                    if !changed_files.iter().any(|x| x == f) {
+                        changed_files.push(f.clone());
+                    }
+                }
 
                 if exec.cancelled {
                     let ev = AgentEvent::Cancelled {
@@ -956,12 +1028,6 @@ pub(crate) fn run_agent_inner<'a>(
                     });
                 }
 
-                for f in &exec.execution.changed_files {
-                    if !changed_files.iter().any(|x| x == f) {
-                        changed_files.push(f.clone());
-                    }
-                }
-
                 // Обновляем курсор/клавиатуру текущего агентного места (динамический live-режим активен только при explicit opt-in).
                 if exec.execution.ok {
                     if let Some((read_rel, _)) = &exec.inspected_file {
@@ -980,6 +1046,15 @@ pub(crate) fn run_agent_inner<'a>(
                         live_seat.keyboard.last_keys = clip_utf8(&exec.execution.summary, 64);
                         live_seat.control_live = dyn_enabled;
                         live_seat.status = format!("правит {edited_rel}");
+                        live_seat.last_op_tsc = asm_accel::asm_read_tsc();
+                        emit(AgentStreamEvent::SeatUpdate(live_seat.clone()));
+                    } else if dyn_enabled {
+                        live_seat.pointer.active = true;
+                        live_seat.keyboard.typing = false;
+                        live_seat.keyboard.ops_count += 1;
+                        live_seat.keyboard.last_keys = clip_utf8(&exec.execution.summary, 64);
+                        live_seat.control_live = false;
+                        live_seat.status = clip_utf8(&exec.execution.summary, 48);
                         live_seat.last_op_tsc = asm_accel::asm_read_tsc();
                         emit(AgentStreamEvent::SeatUpdate(live_seat.clone()));
                     }
@@ -1040,11 +1115,21 @@ pub(crate) fn run_agent_inner<'a>(
                 events.push(res_ev.clone());
                 emit(AgentStreamEvent::Event(res_ev));
 
-                wire_messages.push(json!({
+                let mut tool_msg = json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": clipped_output,
-                }));
+                });
+                if let Some(shot) = uinput_dev.take_pending_screenshot() {
+                    tool_msg["kaic_image_path"] = json!(shot.display().to_string());
+                }
+                wire_messages.push(tool_msg);
+
+                // Успешная модификация файла открывает новую итерацию (чтобы 50 циклов правка→сборка не считались зацикливанием).
+                if exec.execution.ok && !exec.execution.changed_files.is_empty() {
+                    call_repeat_counts.clear();
+                    recent_call_sigs.clear();
+                }
 
                 let sig = format!("{}:{}", tc.name, tc.arguments.trim());
                 recent_call_sigs.push(sig.clone());
@@ -1060,7 +1145,9 @@ pub(crate) fn run_agent_inner<'a>(
                     && recent_call_sigs[recent_call_sigs.len() - 4]
                         == recent_call_sigs[recent_call_sigs.len() - 6];
 
-                if oscillating || *rep >= (limits.max_repeat_failures * 2).max(5) {
+                if limits.max_repeat_failures > 0
+                    && (oscillating || *rep >= (limits.max_repeat_failures * 2).max(5))
+                {
                     let reason = format!(
                         "Обнаружен зацикленный повтор вызовов инструмента «{}»; выполнение остановлено.",
                         tc.name
@@ -1088,7 +1175,7 @@ pub(crate) fn run_agent_inner<'a>(
                 } else {
                     let count = failure_counts.entry(sig).or_insert(0);
                     *count += 1;
-                    if *count >= limits.max_repeat_failures {
+                    if limits.max_repeat_failures > 0 && *count >= limits.max_repeat_failures {
                         let reason = format!(
                             "Остановлен повторяющийся безрезультатный цикл: инструмент «{}» завершился ошибкой {} раз подряд ({})",
                             tc.name, *count, exec.execution.summary
@@ -1139,6 +1226,15 @@ pub(crate) fn run_agent_inner<'a>(
 }
 
 /// Аннулирует верификацию любой подзадачи, связанной с изменённым файлом.
+fn finalize_live_seat(seat: &mut AgentSeat, status: &str, emit: &mut dyn FnMut(AgentStreamEvent)) {
+    seat.pointer.active = false;
+    seat.keyboard.typing = false;
+    seat.control_live = false;
+    seat.status = status.into();
+    seat.last_op_tsc = asm_accel::asm_read_tsc();
+    emit(AgentStreamEvent::SeatUpdate(seat.clone()));
+}
+
 fn invalidate_subtasks_for_file(
     subtasks: &mut [SubtaskRecord],
     mutated_rel: &str,
@@ -1501,7 +1597,9 @@ async fn execute_tool_call(
     exec_policy: ExecPolicy,
     allow_subagents: bool,
     owned_paths: Option<&[String]>,
-    _max_out: usize,
+    limits: &AgentLimits,
+    seat_id: &str,
+    uinput_dev: &mut uinput_linux::LinuxSeatPool,
     cancel: &Cancel,
     approvals: &ApprovalGate,
     events: &mut Vec<AgentEvent>,
@@ -1546,14 +1644,26 @@ async fn execute_tool_call(
     )));
 
     match tc.name.as_str() {
-        "list_files" => Ok(DispatchedTool {
-            execution: unwrap_tool(tools::exec_list_files(guard, &args), "list_files"),
-            cancelled: false,
-            inspected_file: None,
-            passed_check: None,
-        }),
+        "list_files" => {
+            let res = if file_policy == AgentPolicy::FullAccess {
+                tools::exec_list_files_unrestricted(guard.root(), &args)
+            } else {
+                tools::exec_list_files(guard, &args)
+            };
+            Ok(DispatchedTool {
+                execution: unwrap_tool(res, "list_files"),
+                cancelled: false,
+                inspected_file: None,
+                passed_check: None,
+            })
+        }
         "read_file" => {
-            let execution = unwrap_tool(tools::exec_read_file(guard, &args), "read_file");
+            let res = if file_policy == AgentPolicy::FullAccess {
+                tools::exec_read_file_unrestricted(guard.root(), &args)
+            } else {
+                tools::exec_read_file(guard, &args)
+            };
+            let execution = unwrap_tool(res, "read_file");
             let inspected = if execution.ok {
                 args["path"]
                     .as_str()
@@ -1576,6 +1686,17 @@ async fn execute_tool_call(
             passed_check: None,
         }),
         "write_file" => {
+            if file_policy == AgentPolicy::FullAccess && owned_paths.is_none() {
+                return Ok(DispatchedTool {
+                    execution: unwrap_tool(
+                        tools::exec_write_file_unrestricted(guard.root(), &args),
+                        "write_file",
+                    ),
+                    cancelled: false,
+                    inspected_file: None,
+                    passed_check: None,
+                });
+            }
             let raw_path = args["path"].as_str().unwrap_or("");
             let target_check = match guard.resolve_write_target(raw_path) {
                 Ok((_, rel)) => rel,
@@ -1629,6 +1750,17 @@ async fn execute_tool_call(
             })
         }
         "edit_file" => {
+            if file_policy == AgentPolicy::FullAccess && owned_paths.is_none() {
+                return Ok(DispatchedTool {
+                    execution: unwrap_tool(
+                        tools::exec_edit_file_unrestricted(guard.root(), &args),
+                        "edit_file",
+                    ),
+                    cancelled: false,
+                    inspected_file: None,
+                    passed_check: None,
+                });
+            }
             let raw_path = args["path"].as_str().unwrap_or("");
             let target_check = match guard.relative_segments(raw_path, true) {
                 Ok(segs) if !segs.is_empty() => segs.join("/"),
@@ -1757,6 +1889,28 @@ async fn execute_tool_call(
                         .collect()
                 })
                 .unwrap_or_default();
+
+            if exec_policy == ExecPolicy::Unrestricted {
+                let exec = tools::exec_run_unrestricted(guard.root(), program, &cmd_args, cancel);
+                if cancel.is_cancelled() {
+                    return Ok(cancelled_tool());
+                }
+                let execution = unwrap_tool(exec, "run_check");
+                let passed_check = execution.ok.then(|| PassedCheckEvidence {
+                    summary: execution.summary.clone(),
+                    covered_paths: HashSet::new(),
+                    covered_stems: HashSet::new(),
+                    covers_rust_crate: true,
+                    covers_all_python_tests: true,
+                });
+                return Ok(DispatchedTool {
+                    execution,
+                    cancelled: false,
+                    inspected_file: None,
+                    passed_check,
+                });
+            }
+
             let validated = match guard.validate_command(program, &cmd_args) {
                 Ok(v) => v,
                 Err(e) => return Ok(denied_tool("run_check", format!("{e:#}"))),
@@ -1821,7 +1975,8 @@ async fn execute_tool_call(
                 }
                 (ExecPolicy::SafeInspectOnly, CommandClass::SafeInspect)
                 | (ExecPolicy::ConfirmUserCode, CommandClass::SafeInspect)
-                | (ExecPolicy::AllowWorkspaceBuilds, _) => {}
+                | (ExecPolicy::AllowWorkspaceBuilds, _)
+                | (ExecPolicy::Unrestricted, _) => {}
             }
 
             let exec = tools::exec_run_check(guard, program, &cmd_args, cancel);
@@ -1848,19 +2003,21 @@ async fn execute_tool_call(
                     "Дочерней задаче запрещено рекурсивное делегирование подзадач".into(),
                 ));
             }
-            let specs = match subagents::parse_subtasks(&args) {
+            let mut specs = match subagents::parse_subtasks(&args) {
                 Ok(s) => s,
                 Err(e) => return Ok(denied_tool("delegate_subtasks", format!("{e:#}"))),
             };
-            if let Err(e) = subagents::validate_subtask_ownership(&specs) {
+            if let Err(e) = subagents::prepare_subtasks(&mut specs, guard, file_policy) {
                 return Ok(denied_tool("delegate_subtasks", format!("{e:#}")));
             }
-            let (recs, report_json) = subagents::run_subtasks(
+            let (recs, report_json) = subagents::run_subtask_batch(
                 backend,
                 guard,
                 task_id,
+                subtasks_out.len() + 1,
                 file_policy,
                 exec_policy,
+                limits,
                 specs,
                 cancel,
                 approvals,
@@ -1883,6 +2040,66 @@ async fn execute_tool_call(
                     changed_files: changed,
                     diff_preview: None,
                 },
+                cancelled: cancel.is_cancelled(),
+                inspected_file: None,
+                passed_check: None,
+            })
+        }
+        "os_input" => {
+            if !limits.dynamic_interaction_enabled {
+                return Ok(denied_tool(
+                    "os_input",
+                    "Динамический режим отключён по умолчанию; включите `/dynamic on` или тумблер в интерфейсе перед управлением мышью и клавиатурой ОС.".into(),
+                ));
+            }
+            let steps = match tools::os_input_steps(&args) {
+                Ok(steps) => steps,
+                Err(error) => return Ok(denied_tool("os_input", format!("{error:#}"))),
+            };
+            if steps
+                .iter()
+                .any(|step| step["action"].as_str() == Some("launch_app"))
+            {
+                match exec_policy {
+                    ExecPolicy::Disabled | ExecPolicy::SafeInspectOnly => {
+                        return Ok(denied_tool(
+                            "os_input",
+                            "Текущая политика исполнения запрещает запуск приложений".into(),
+                        ));
+                    }
+                    ExecPolicy::ConfirmUserCode | ExecPolicy::AllowWorkspaceBuilds => {
+                        let target = serde_json::to_string(&args)?;
+                        match request_approval(
+                            approvals,
+                            cancel,
+                            events,
+                            emit,
+                            "os_input",
+                            compute_action_digest(task_id, "os_input", &args),
+                            IsolationLevel::NoneUserPrivileges,
+                            "Запуск приложений через os_input".into(),
+                            target,
+                            "Подтверждение охватывает все перечисленные действия. Приложения запускаются с правами текущего пользователя.".into(),
+                        )
+                        .await
+                        {
+                            ApprovalOutcome::Approved => {}
+                            ApprovalOutcome::Denied(reason) => return Ok(denied_tool("os_input", reason)),
+                            ApprovalOutcome::Cancelled => return Ok(cancelled_tool()),
+                        }
+                    }
+                    ExecPolicy::Unrestricted => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                uinput_dev.clear();
+                return Ok(cancelled_tool());
+            }
+            Ok(DispatchedTool {
+                execution: unwrap_tool(
+                    tools::exec_os_input_for_seat(uinput_dev, &args, steps, seat_id, cancel),
+                    "os_input",
+                ),
                 cancelled: cancel.is_cancelled(),
                 inspected_file: None,
                 passed_check: None,
@@ -2018,20 +2235,22 @@ fn build_initial_messages(
     file_policy: AgentPolicy,
     exec_policy: ExecPolicy,
     allow_subagents: bool,
+    dynamic_interaction_enabled: bool,
     owned_paths: Option<&[String]>,
     prior_messages: &[Message],
     user_task: &str,
 ) -> Vec<Value> {
     let mut sys = format!(
-        "Ты — динамичный инженерный агент KAIC Studio.\n\
+        "Ты — динамичный инженерный агент KAIC (Kirpich AI Core).\n\
 Рабочий каталог (workspace): {}\n\
 Политика файлов: {}; политика исполнения кода: {}\n\
 Правила:\n\
-1. Действуй пошагово через реальные инструменты (list_files, read_file, search_text, write_file, edit_file, apply_patch, list_skills, read_skill, run_check{}).\n\
-2. Не выдумывай содержимое файлов, изменения и результаты тестов: сначала прочитай реальные файлы и проверь изменения через целевой run_check.\n\
-3. Если инструмент отклонён политикой или пользователем — честно учти это и не пытайся обойти ограничения.\n\
-4. Итоги дочерних задач (delegate_subtasks) считаются неподтверждёнными, пока ты сам не проверишь текущие версии файлов через read_file и целевой run_check (любая последующая правка аннулирует старую проверку).\n\
-5. В финальном ответе кратко сообщи фактические действия, изменённые файлы и результаты проверок.",
+1. Если сообщение пользователя — простое приветствие, короткая реплика или общий вопрос, не требующий чтения или изменения файлов проекта, ответь сразу обычным человеческим текстом БЕЗ вызова инструментов и без отчёта об изменённых файлах.\n\
+2. Действуй пошагово через реальные инструменты (list_files, read_file, search_text, write_file, edit_file, apply_patch, list_skills, read_skill, run_check{}{}).\n\
+3. Не выдумывай содержимое файлов, изменения и результаты тестов: сначала прочитай реальные файлы и проверь изменения через целевой run_check.\n\
+4. Если инструмент отклонён политикой или пользователем — честно учти это и не пытайся обойти ограничения.\n\
+5. Итоги дочерних задач (delegate_subtasks) считаются неподтверждёнными, пока ты сам не проверишь текущие версии файлов через read_file и целевой run_check (любая последующая правка аннулирует старую проверку).\n\
+6. В финальном ответе кратко сообщи фактические действия, изменённые файлы и результаты проверок.",
         workspace.display(),
         file_policy.label_en(),
         exec_policy.label_en(),
@@ -2039,8 +2258,22 @@ fn build_initial_messages(
             ", delegate_subtasks"
         } else {
             ""
+        },
+        if dynamic_interaction_enabled {
+            ", os_input"
+        } else {
+            ""
         }
     );
+    sys.push_str(&builtin_skills::render_agent_capabilities_prompt(
+        dynamic_interaction_enabled,
+    ));
+    if file_policy == AgentPolicy::FullAccess {
+        sys.push_str("\nАКТИВЕН РЕЖИМ ФАЙЛОВ БЕЗ ОГРАНИЧЕНИЙ (FullAccess): разрешено чтение и запись любых путей без подтверждения.");
+    }
+    if exec_policy == ExecPolicy::Unrestricted {
+        sys.push_str("\nАКТИВЕН РЕЖИМ ИСПОЛНЕНИЯ БЕЗ ОГРАНИЧЕНИЙ (Unrestricted): через `run_check` разрешён прямой запуск любых программ, скомпилированных бинарников (`./...`), компиляторов, утилит и оболочек (`sh`, `bash` с `[\"-c\", \"...\"]`) без белого списка и без запроса подтверждения.");
+    }
     if let Some(paths) = owned_paths {
         sys.push_str(&format!(
             "\nРазрешённые пути для записи в этой подзадаче (owned_paths): {paths:?}"

@@ -263,6 +263,31 @@ impl TaskStore {
         .context("паника в фоновом потоке Task Store")?
     }
 
+    /// Страница без переписки. UUID неизменяем, поэтому смена статуса
+    /// задачи во время обхода не переносит её на другую страницу.
+    pub async fn list_summaries(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<Task>> {
+        let conn = self.conn.clone();
+        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        tokio::task::spawn_blocking(move || -> Result<Vec<Task>> {
+            let conn = conn.lock().map_err(|e| anyhow::anyhow!("TaskStore mutex poisoned: {e}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, category, status, created_at, updated_at, '[]', pending_telegram_message_id
+                 FROM tasks WHERE id > ?1 ORDER BY id LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![after, limit], row_to_raw)?;
+            let mut tasks = Vec::new();
+            for row in rows {
+                let mut task = raw_to_task(row?)?;
+                task.pending_tool_approval = select_pending_approval(&conn, task.id)?;
+                task.recovery = select_recovery(&conn, task.id)?;
+                tasks.push(task);
+            }
+            Ok(tasks)
+        })
+        .await
+        .context("паника в фоновом потоке Task Store")?
+    }
+
     /// Возвращает задачу по ID, если она существует.
     pub async fn get(&self, id: Uuid) -> Result<Option<Task>> {
         let conn = self.conn.clone();

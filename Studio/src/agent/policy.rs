@@ -21,6 +21,8 @@ pub enum AgentPolicy {
     #[default]
     ApprovalRequired,
     WorkspaceWrite,
+    /// Режим полного доступа без ограничений рабочей области и без запросов подтверждения.
+    FullAccess,
 }
 
 impl AgentPolicy {
@@ -29,6 +31,7 @@ impl AgentPolicy {
             Self::ReadOnly => "Только чтение (read-only)",
             Self::ApprovalRequired => "Подтверждение правок (approval-required)",
             Self::WorkspaceWrite => "Запись в workspace (workspace-write)",
+            Self::FullAccess => "Без ограничений (full-access)",
         }
     }
 
@@ -37,6 +40,7 @@ impl AgentPolicy {
             Self::ReadOnly => "Read-only",
             Self::ApprovalRequired => "Approval required",
             Self::WorkspaceWrite => "Workspace write",
+            Self::FullAccess => "Full access",
         }
     }
 
@@ -45,6 +49,9 @@ impl AgentPolicy {
             "read-only" | "read_only" | "readonly" => Ok(Self::ReadOnly),
             "approval-required" | "approval_required" | "approval" => Ok(Self::ApprovalRequired),
             "workspace-write" | "workspace_write" | "write" => Ok(Self::WorkspaceWrite),
+            "full-access" | "full_access" | "full" | "unrestricted" | "yolo" => {
+                Ok(Self::FullAccess)
+            }
             other => bail!("Неизвестная файловая политика агента: {other}"),
         }
     }
@@ -63,6 +70,8 @@ pub enum ExecPolicy {
     #[default]
     ConfirmUserCode,
     AllowWorkspaceBuilds,
+    /// Режим исполнения любых команд, бинарников и шеллов без белого списка и без подтверждения.
+    Unrestricted,
 }
 
 impl ExecPolicy {
@@ -72,6 +81,7 @@ impl ExecPolicy {
             Self::SafeInspectOnly => "Только безопасный осмотр (safe-inspect)",
             Self::ConfirmUserCode => "Подтверждение запуска кода (confirm-user-code)",
             Self::AllowWorkspaceBuilds => "Сборки/тесты без запроса (allow-builds)",
+            Self::Unrestricted => "Без ограничений — любые команды (unrestricted)",
         }
     }
 
@@ -81,6 +91,7 @@ impl ExecPolicy {
             Self::SafeInspectOnly => "safe-inspect",
             Self::ConfirmUserCode => "confirm-user-code",
             Self::AllowWorkspaceBuilds => "allow-builds",
+            Self::Unrestricted => "unrestricted",
         }
     }
 
@@ -94,6 +105,7 @@ impl ExecPolicy {
             "allow-workspace-builds" | "allow_workspace_builds" | "allow-builds" => {
                 Ok(Self::AllowWorkspaceBuilds)
             }
+            "unrestricted" | "full" | "all" | "yolo" | "bypass" => Ok(Self::Unrestricted),
             other => bail!("Неизвестная политика исполнения кода: {other}"),
         }
     }
@@ -382,6 +394,15 @@ impl WorkspaceGuard {
                 }
             }
         }
+        // Если модель повторила имя самой рабочей папки в начале относительного пути
+        // (`Test_for_LLM_KAIC/file.py` внутри `/home/user/Test_for_LLM_KAIC`), аккуратно снимаем дубль.
+        if segs.len() >= 2
+            && let Some(ws_name) = self.root.file_name().and_then(|s| s.to_str())
+            && segs[0] == ws_name
+            && !self.root.join(&segs[0]).exists()
+        {
+            segs.remove(0);
+        }
         let mut virtual_path = self.root.clone();
         for s in &segs {
             virtual_path.push(s);
@@ -492,7 +513,15 @@ impl WorkspaceGuard {
                     .ok_or_else(|| anyhow::anyhow!("Укажите подкоманду cargo"))?;
                 if !matches!(
                     sub,
-                    "test" | "check" | "clippy" | "build" | "fmt" | "metadata" | "bench" | "doc"
+                    "test"
+                        | "check"
+                        | "clippy"
+                        | "build"
+                        | "run"
+                        | "fmt"
+                        | "metadata"
+                        | "bench"
+                        | "doc"
                 ) {
                     bail!("Подкоманда «cargo {sub}» запрещена политикой безопасности");
                 }
@@ -526,9 +555,29 @@ impl WorkspaceGuard {
                 })
             }
             "python3" => {
+                if args.is_empty() {
+                    bail!("Укажите файл скрипта `.py` или `-m <модуль>` для python3");
+                }
+                // Прямой запуск Python-скрипта внутри workspace (`python3 script.py [args...]`), но НЕ `python3 -c`!
+                if !args[0].starts_with('-') && args[0].ends_with(".py") {
+                    self.relative_segments(&args[0], false)?;
+                    let mut risks = self.inspect_python_risk_factors();
+                    risks.push(format!("запуск Python-скрипта {}", args[0]));
+                    let mut safe_args = vec!["-B".into()];
+                    safe_args.extend_from_slice(args);
+                    return Ok(ValidatedCommand {
+                        program: "python3".into(),
+                        args: safe_args,
+                        raw_args: args.to_vec(),
+                        class: CommandClass::UserCodeExecution,
+                        isolation: IsolationLevel::NoneUserPrivileges,
+                        risk_factors: risks,
+                        is_verification_check: true,
+                    });
+                }
                 if args.len() < 2 || args[0] != "-m" {
                     bail!(
-                        "python3 разрешён только в виде «python3 -m py_compile|unittest|pytest ...»"
+                        "python3 разрешён для скриптов `<файл>.py` или модулей `python3 -m py_compile|unittest|pytest ...`"
                     );
                 }
                 let mut risks = self.inspect_python_risk_factors();
@@ -652,10 +701,10 @@ impl WorkspaceGuard {
                     is_verification_check: true,
                 })
             }
-            "rustc" => {
+            "rustc" | "gcc" | "cc" | "clang" | "g++" | "clang++" | "zig" => {
                 if args.len() == 1 && args[0] == "--version" {
                     Ok(ValidatedCommand {
-                        program: "rustc".into(),
+                        program: prog.to_string(),
                         args: args.to_vec(),
                         raw_args: args.to_vec(),
                         class: CommandClass::SafeInspect,
@@ -665,12 +714,14 @@ impl WorkspaceGuard {
                     })
                 } else {
                     Ok(ValidatedCommand {
-                        program: "rustc".into(),
+                        program: prog.to_string(),
                         args: args.to_vec(),
                         raw_args: args.to_vec(),
                         class: CommandClass::UserCodeExecution,
                         isolation: IsolationLevel::NoneUserPrivileges,
-                        risk_factors: vec!["rustc компилирует код проекта и proc-macro".into()],
+                        risk_factors: vec![format!(
+                            "{prog} компилирует/запускает код проекта с правами пользователя"
+                        )],
                         is_verification_check: true,
                     })
                 }
@@ -842,10 +893,11 @@ fn openat_dir_nofollow(parent_fd: libc::c_int, seg: &str, create: bool) -> Resul
         }
     }
     if fd < 0 {
-        bail!(
-            "Каталог «{seg}» отклонён (symlink или недоступен): {}",
-            std::io::Error::last_os_error()
-        );
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            bail!("Каталог «{seg}» не найден");
+        }
+        bail!("Каталог «{seg}» отклонён (symlink или недоступен): {err}");
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -860,10 +912,11 @@ fn openat_file_nofollow(
     let flags = extra_flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags, mode as libc::c_uint) };
     if fd < 0 {
-        bail!(
-            "Открытие файла «{name}» отклонено (symlink или ошибка ОС): {}",
-            std::io::Error::last_os_error()
-        );
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            bail!("Файл «{name}» не найден");
+        }
+        bail!("Открытие файла «{name}» отклонено (symlink или ошибка ОС): {err}");
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -873,16 +926,7 @@ fn is_forbidden_workspace_root(root: &Path) -> bool {
         "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/var",
         "/boot", "/root", "/opt",
     ];
-    if forbidden.iter().any(|p| root == Path::new(p)) {
-        return true;
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && let Ok(canon_home) = PathBuf::from(home).canonicalize()
-        && root == canon_home
-    {
-        return true;
-    }
-    false
+    forbidden.iter().any(|p| root == Path::new(p))
 }
 
 pub fn is_sensitive_path(path: &Path, workspace_root: &Path, for_write: bool) -> bool {

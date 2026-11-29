@@ -72,7 +72,10 @@ impl SseDecoder {
                                 if let Some(s) = c["delta"]["content"].as_str() {
                                     out.push(StreamEvent::Text(s.into()));
                                 }
-                                if let Some(s) = c["delta"]["reasoning_content"].as_str() {
+                                if let Some(s) = c["delta"]["reasoning_content"]
+                                    .as_str()
+                                    .or_else(|| c["delta"]["reasoning"].as_str())
+                                {
                                     out.push(StreamEvent::Reasoning(s.into()));
                                 }
                                 if let Some(calls) = c["delta"]["tool_calls"].as_array() {

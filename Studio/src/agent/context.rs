@@ -35,7 +35,18 @@ pub fn context_metrics(
     context_limit: usize,
     compactions: u32,
 ) -> ContextMetrics {
-    let used_tokens = estimate_messages_tokens(messages);
+    metrics_from_estimate(
+        estimate_messages_tokens(messages),
+        context_limit,
+        compactions,
+    )
+}
+
+pub(super) fn metrics_from_estimate(
+    used_tokens: usize,
+    context_limit: usize,
+    compactions: u32,
+) -> ContextMetrics {
     let limit = context_limit.max(512);
     let pct = ((used_tokens.saturating_mul(100)) / limit).min(100) as u8;
     ContextMetrics {
@@ -58,8 +69,26 @@ pub fn compact_wire_messages(
     last_check_summary: Option<&str>,
     force: bool,
 ) -> Option<CompactionSummary> {
-    let limit = context_limit.max(512);
     let tokens_before = estimate_messages_tokens(messages);
+    compact_wire_messages_measured(
+        messages,
+        context_limit,
+        changed_files,
+        last_check_summary,
+        force,
+        tokens_before,
+    )
+}
+
+pub(super) fn compact_wire_messages_measured(
+    messages: &mut Vec<Value>,
+    context_limit: usize,
+    changed_files: &[String],
+    last_check_summary: Option<&str>,
+    force: bool,
+    tokens_before: usize,
+) -> Option<CompactionSummary> {
+    let limit = context_limit.max(512);
     let threshold = (limit * 78) / 100;
     if !force && tokens_before < threshold {
         return None;
@@ -160,6 +189,12 @@ mod tests {
             false,
         )
         .expect("compaction should trigger");
+        let metrics = context_metrics(&msgs, before, 1);
+        assert_eq!(summary.tokens_before, before);
+        assert_eq!(
+            metrics,
+            metrics_from_estimate(summary.tokens_after, before, 1)
+        );
         assert!(summary.tokens_after < summary.tokens_before);
         assert!(summary.dropped_messages >= 6);
         assert_eq!(msgs[0]["content"], "Системные правила");

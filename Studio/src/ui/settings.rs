@@ -1,6 +1,6 @@
 //! Настройки KAIC Studio (язык EN/RU, папка моделей, HF_TOKEN, параметры llama.cpp).
-use super::{Studio, anim, palette};
-use crate::{catalog, kaic::Secret, network::LocalEndpoint, service::Job};
+use super::{Studio, anim, icons, palette};
+use crate::{catalog, kaic::Secret, llama::ComputeDevice, network::LocalEndpoint, service::Job};
 use eframe::egui::{self, Color32, RichText, Stroke};
 
 impl Studio {
@@ -20,7 +20,7 @@ impl Studio {
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let pal = palette::p();
+        let pal = palette::active(&ctx);
         let lang = self.lang();
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.settings_open = false;
@@ -155,6 +155,116 @@ impl Studio {
                                             }
                                         }
                                     },
+                                );
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+
+                            // Выбор темы оформления (Carbon / Bone) из `Desige/kaic-palette.json`
+                            let active_theme =
+                                palette::GuiTheme::from_code(&self.state.settings.gui_theme);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(lang.t("Theme", "Тема оформления"))
+                                            .strong()
+                                            .size(13.0)
+                                            .color(pal.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(lang.t(
+                                            "Official Carbon (dark) & Bone (light) palettes",
+                                            "Официальные палитры Carbon (тёмная) и Bone (светлая)",
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.ink_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        for (candidate, label) in [
+                                            (
+                                                palette::GuiTheme::Bone,
+                                                lang.t("Bone (Light)", "Bone (светлая)"),
+                                            ),
+                                            (
+                                                palette::GuiTheme::Carbon,
+                                                lang.t("Carbon (Dark)", "Carbon (тёмная)"),
+                                            ),
+                                        ] {
+                                            let is_sel = active_theme == candidate;
+                                            let cand_pal = palette::for_theme(candidate);
+                                            let card = egui::Frame::new()
+                                                .fill(if is_sel {
+                                                    pal.surface_2
+                                                } else {
+                                                    pal.surface_0
+                                                })
+                                                .stroke(Stroke::new(
+                                                    if is_sel { 1.5 } else { 1.0 },
+                                                    if is_sel { pal.brand } else { pal.line },
+                                                ))
+                                                .corner_radius(8)
+                                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        for sw in [
+                                                            cand_pal.surface_0,
+                                                            cand_pal.brand,
+                                                            cand_pal.ceramic_200,
+                                                            cand_pal.ink,
+                                                        ] {
+                                                            let (r, _) = ui.allocate_exact_size(
+                                                                egui::vec2(10.0, 10.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(r, 2, sw);
+                                                            ui.painter().rect_stroke(
+                                                                r,
+                                                                2,
+                                                                Stroke::new(0.8, cand_pal.line_strong),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(label).size(12.0).color(
+                                                                if is_sel {
+                                                                    pal.ink
+                                                                } else {
+                                                                    pal.ink_muted
+                                                                },
+                                                            ),
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .interact(egui::Sense::click());
+                                            if card.clicked() && !is_sel {
+                                                self.state.settings.gui_theme =
+                                                    candidate.code().into();
+                                                super::apply_theme_style(&ctx, candidate);
+                                                self.mark_dirty();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                icons::mono_mark(ui, 18.0);
+                                icons::wordmark(ui, 16.0);
+                                ui.label(
+                                    RichText::new(" · Desige/kaic-palette.json")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.ink_muted),
                                 );
                             });
                         });
@@ -426,6 +536,68 @@ impl Studio {
                                                 );
                                             });
                                         }
+                                    } else {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(lang.t(
+                                                    "Compute device",
+                                                    "Устройство вычислений",
+                                                ))
+                                                .size(12.5)
+                                                .color(pal.ink),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    for (dev, label) in [
+                                                        (
+                                                            ComputeDevice::GpuOnly,
+                                                            lang.t("GPU Only", "Только GPU"),
+                                                        ),
+                                                        (
+                                                            ComputeDevice::Cpu,
+                                                            lang.t("CPU Only", "Только CPU"),
+                                                        ),
+                                                        (
+                                                            ComputeDevice::Auto,
+                                                            lang.t(
+                                                                "Auto (GPU → CPU)",
+                                                                "Авто (GPU → CPU)",
+                                                            ),
+                                                        ),
+                                                    ] {
+                                                        let sel =
+                                                            self.state.settings.compute_device == dev;
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(label).size(12.0).color(
+                                                                if sel {
+                                                                    pal.ink
+                                                                } else {
+                                                                    pal.ink_muted
+                                                                },
+                                                            ),
+                                                        )
+                                                        .fill(if sel {
+                                                            pal.surface_2
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            if sel { pal.brand } else { pal.line },
+                                                        ))
+                                                        .corner_radius(6);
+                                                        if ui.add(btn).clicked() && !sel {
+                                                            self.state.settings.compute_device =
+                                                                dev;
+                                                            self.mark_dirty();
+                                                            self.start(Job::Unload);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
                                     }
                                 });
                                 ui.add_space(10.0);
@@ -530,6 +702,29 @@ impl Studio {
                                 );
                             },
                         );
+                        ui.add_space(12.0);
+
+                        // ── 5. Архитектура и контур безопасности ──────────
+                        settings_card(
+                            ui,
+                            lang.t(
+                                "KAIC Security & Architecture",
+                                "Архитектура и контур безопасности KAIC",
+                            ),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(lang.t(
+                                        "Official Native Rust runtime architecture with 2-axis File/Exec policy & single-use SHA-256 approvals.",
+                                        "Официальная архитектура нативной среды на Rust: двухосевая политика файлов/кода и одноразовые SHA-256 подтверждения.",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.ink_muted),
+                                );
+                                ui.add_space(8.0);
+                                let diagram_w = ui.available_width().max(220.0);
+                                icons::architecture_diagram(ui, diagram_w);
+                            },
+                        );
                         ui.add_space(20.0);
                     });
                 });
@@ -538,7 +733,7 @@ impl Studio {
 }
 
 fn settings_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     let inner_w = (ui.available_width() - 34.0).max(200.0);
     egui::Frame::new()
         .fill(pal.surface_1)

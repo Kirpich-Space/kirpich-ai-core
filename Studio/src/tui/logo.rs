@@ -1,4 +1,5 @@
 //! Официальный логотип и знак KAIC для терминального интерфейса (`Desige/kaic-mark.svg`,
+//! `Desige/kaic-mark-mono-dark.svg`, `Desige/kaic-mark-mono-light.svg`,
 //! `Desige/kaic-wordmark-on-dark.svg`, `Desige/kaic-wordmark-on-light.svg`).
 //!
 //! Настольный маскот зарезервирован исключительно за GUI (`Studio/src/ui/`)
@@ -7,22 +8,115 @@
 //! Поддерживается каскад протоколов отображения с плавной деградацией:
 //! 1. `KittyGraphics` — встроенный PNG-рендер официального SVG через протокол Kitty (`\x1b_G...`);
 //! 2. `Iterm2Inline` — встроенный PNG-рендер официального SVG через OSC 1337 (`iTerm2` / `WezTerm`);
-//! 3. `HalfBlock` — точная растеризация `Studio/assets/kaic-mark.svg` через `resvg` в сетку `10×10`
+//! 3. `HalfBlock` / `MonoHalfBlock` — точная растеризация `Studio/assets/kaic-mark*.svg` через `resvg` в сетку `10×10`
 //!    субпикселей (`5` строк × `10` колонок символов `▀`, пропорция `1:1`) с каноническими цветами
 //!    `#D2602C` (`kiln-500`), `#F0C9AE` (`ceramic-200`), `#F4F1EC` (`bone-100`) и `#0B0B0C` (`carbon-950`);
 //! 4. `TextFallback` — чистый геометрический знак `[▸▸▸]` без управляющих кодов для `NO_COLOR`,
 //!    `--no-color` и голых TTY (`TERM=dumb`).
 
-use super::term::{ColorMode, Rgb, StyleRole, TuiTheme, style_themed, theme_tokens};
+use super::term::{
+    ColorMode, Rgb, StyleRole, TuiTheme, style_themed, terminal_cell_aspect, theme_tokens,
+};
 use crate::attachments::{base64_encode, render_svg_dynamic_image};
 use image::GenericImageView;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 const KAIC_MARK_SVG: &[u8] = include_bytes!("../../assets/kaic-mark.svg");
+const KAIC_MARK_MONO_DARK_SVG: &[u8] = include_bytes!("../../assets/kaic-mark-mono-dark.svg");
+const KAIC_MARK_MONO_LIGHT_SVG: &[u8] = include_bytes!("../../assets/kaic-mark-mono-light.svg");
 const KAIC_WORDMARK_DARK_SVG: &[u8] = include_bytes!("../../assets/kaic-wordmark-on-dark.svg");
 const KAIC_WORDMARK_LIGHT_SVG: &[u8] = include_bytes!("../../assets/kaic-wordmark-on-light.svg");
 
+/// Официальное разрешение рендера SVG wordmark для HiDPI/2K терминалов (`2048 × 690` px по `viewBox="0 0 190 64"`).
+const WORDMARK_TARGET_WIDTH_PX: u32 = 2048;
+const WORDMARK_ASPECT_RATIO: f32 = 190.0 / 64.0;
 const GRID_SIDE: usize = 10;
+
+/// Настраиваемый пользователем режим отображения официального логотипа KAIC (`/logo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogoMode {
+    #[default]
+    Auto,
+    Kitty2k,
+    Iterm2,
+    HalfBlock,
+    Mono,
+    Compact,
+    Off,
+}
+
+impl LogoMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Kitty2k,
+        Self::Iterm2,
+        Self::HalfBlock,
+        Self::Mono,
+        Self::Compact,
+        Self::Off,
+    ];
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "kitty" | "kitty2k" | "2k" => Some(Self::Kitty2k),
+            "iterm" | "iterm2" | "wezterm" => Some(Self::Iterm2),
+            "halfblock" | "blocks" | "unicode" => Some(Self::HalfBlock),
+            "mono" | "monochrome" => Some(Self::Mono),
+            "compact" | "text" | "minimal" => Some(Self::Compact),
+            "off" | "none" | "hide" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто (2K / HalfBlock)",
+            Self::Kitty2k => "Kitty Graphics 2K",
+            Self::Iterm2 => "iTerm2 / WezTerm 2K",
+            Self::HalfBlock => "HalfBlock 1:1",
+            Self::Mono => "Монохромный 1:1",
+            Self::Compact => "Компактный [▸▸▸]",
+            Self::Off => "Скрыт",
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn resolve(self, color: ColorMode) -> Option<LogoProtocol> {
+        match self {
+            Self::Auto => Some(LogoProtocol::detect(color)),
+            Self::Kitty2k => Some(if color == ColorMode::Plain {
+                LogoProtocol::TextFallback
+            } else {
+                LogoProtocol::KittyGraphics
+            }),
+            Self::Iterm2 => Some(if color == ColorMode::Plain {
+                LogoProtocol::TextFallback
+            } else {
+                LogoProtocol::Iterm2Inline
+            }),
+            Self::HalfBlock => Some(if color == ColorMode::Plain {
+                LogoProtocol::TextFallback
+            } else {
+                LogoProtocol::HalfBlock
+            }),
+            Self::Mono => Some(if color == ColorMode::Plain {
+                LogoProtocol::TextFallback
+            } else {
+                LogoProtocol::MonoHalfBlock
+            }),
+            Self::Compact => Some(LogoProtocol::TextFallback),
+            Self::Off => None,
+        }
+    }
+}
 
 /// Протокол вывода официального логотипа KAIC в терминале.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +124,7 @@ pub enum LogoProtocol {
     KittyGraphics,
     Iterm2Inline,
     HalfBlock,
+    MonoHalfBlock,
     TextFallback,
 }
 
@@ -44,6 +139,7 @@ impl LogoProtocol {
                 "kitty" => return Self::KittyGraphics,
                 "iterm2" | "iterm" | "wezterm" => return Self::Iterm2Inline,
                 "halfblock" | "unicode" | "blocks" => return Self::HalfBlock,
+                "mono" | "monochrome" => return Self::MonoHalfBlock,
                 "none" | "text" | "ascii" | "off" => return Self::TextFallback,
                 _ => {}
             }
@@ -140,48 +236,110 @@ fn classify_mark_pixel(r: u8, g: u8, b: u8, a: u8) -> MarkCell {
     best
 }
 
-fn rasterized_mark_grid() -> &'static [[MarkCell; GRID_SIDE]; GRID_SIDE] {
-    static GRID: OnceLock<[[MarkCell; GRID_SIDE]; GRID_SIDE]> = OnceLock::new();
-    GRID.get_or_init(|| {
-        let mut out = [[MarkCell::Transparent; GRID_SIDE]; GRID_SIDE];
-        if let Ok(img) = render_svg_dynamic_image(KAIC_MARK_SVG, 320) {
-            let (w, h) = img.dimensions();
-            for (gy, row) in out.iter_mut().enumerate() {
-                let py = (((gy as f32 + 0.5) * h as f32) / GRID_SIDE as f32)
+fn rasterize_svg_grid(svg: &[u8]) -> [[MarkCell; GRID_SIDE]; GRID_SIDE] {
+    let mut out = [[MarkCell::Transparent; GRID_SIDE]; GRID_SIDE];
+    if let Ok(img) = render_svg_dynamic_image(svg, 320) {
+        let (w, h) = img.dimensions();
+        for (gy, row) in out.iter_mut().enumerate() {
+            let py = (((gy as f32 + 0.5) * h as f32) / GRID_SIDE as f32)
+                .floor()
+                .clamp(0.0, h.saturating_sub(1) as f32) as u32;
+            for (gx, slot) in row.iter_mut().enumerate() {
+                let px = (((gx as f32 + 0.5) * w as f32) / GRID_SIDE as f32)
                     .floor()
-                    .clamp(0.0, h.saturating_sub(1) as f32) as u32;
-                for (gx, slot) in row.iter_mut().enumerate() {
-                    let px = (((gx as f32 + 0.5) * w as f32) / GRID_SIDE as f32)
-                        .floor()
-                        .clamp(0.0, w.saturating_sub(1) as f32) as u32;
-                    let rgba = img.get_pixel(px, py).0;
-                    *slot = classify_mark_pixel(rgba[0], rgba[1], rgba[2], rgba[3]);
-                }
+                    .clamp(0.0, w.saturating_sub(1) as f32) as u32;
+                let rgba = img.get_pixel(px, py).0;
+                *slot = classify_mark_pixel(rgba[0], rgba[1], rgba[2], rgba[3]);
             }
         }
-        out
+    }
+    out
+}
+
+fn rasterized_mark_grid() -> &'static [[MarkCell; GRID_SIDE]; GRID_SIDE] {
+    static GRID: OnceLock<[[MarkCell; GRID_SIDE]; GRID_SIDE]> = OnceLock::new();
+    GRID.get_or_init(|| rasterize_svg_grid(KAIC_MARK_SVG))
+}
+
+fn rasterized_mono_grid(light_surface: bool) -> &'static [[MarkCell; GRID_SIDE]; GRID_SIDE] {
+    static MONO_LIGHT_CURSOR: OnceLock<[[MarkCell; GRID_SIDE]; GRID_SIDE]> = OnceLock::new();
+    static MONO_DARK_CURSOR: OnceLock<[[MarkCell; GRID_SIDE]; GRID_SIDE]> = OnceLock::new();
+    if light_surface {
+        MONO_DARK_CURSOR.get_or_init(|| rasterize_svg_grid(KAIC_MARK_MONO_DARK_SVG))
+    } else {
+        MONO_LIGHT_CURSOR.get_or_init(|| rasterize_svg_grid(KAIC_MARK_MONO_LIGHT_SVG))
+    }
+}
+
+struct EncodedWordmark {
+    width_px: u32,
+    height_px: u32,
+    png_b64: String,
+}
+
+fn render_svg_2k_png(svg_bytes: &[u8], target_w: u32) -> Option<EncodedWordmark> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt).ok()?;
+    let size = tree.size();
+    let sw = size.width().max(1.0);
+    let sh = size.height().max(1.0);
+    let scale = target_w as f32 / sw;
+    let w = target_w.max(64);
+    let h = (sh * scale).round().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(w as f32 / sw, h as f32 / sh);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let mut data = pixmap.take();
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a > 0.0 && a < 255.0 {
+            let k = 255.0 / a;
+            px[0] = ((px[0] as f32) * k).round().min(255.0) as u8;
+            px[1] = ((px[1] as f32) * k).round().min(255.0) as u8;
+            px[2] = ((px[2] as f32) * k).round().min(255.0) as u8;
+        }
+    }
+    let rgba = image::RgbaImage::from_raw(w, h, data)?;
+    let img = image::DynamicImage::ImageRgba8(rgba);
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(EncodedWordmark {
+        width_px: w,
+        height_px: h,
+        png_b64: base64_encode(&png),
     })
 }
 
-fn wordmark_png_base64(theme: TuiTheme) -> Option<&'static str> {
-    static DARK_B64: OnceLock<Option<String>> = OnceLock::new();
-    static LIGHT_B64: OnceLock<Option<String>> = OnceLock::new();
-    let slot = match theme {
-        TuiTheme::Carbon => &DARK_B64,
-        TuiTheme::Bone => &LIGHT_B64,
+fn wordmark_png_2k(theme: TuiTheme) -> Option<&'static EncodedWordmark> {
+    static DARK_WM: OnceLock<Option<EncodedWordmark>> = OnceLock::new();
+    static LIGHT_WM: OnceLock<Option<EncodedWordmark>> = OnceLock::new();
+    let (slot, svg) = if theme.is_light() {
+        (&LIGHT_WM, KAIC_WORDMARK_LIGHT_SVG)
+    } else {
+        (&DARK_WM, KAIC_WORDMARK_DARK_SVG)
     };
-    let svg = match theme {
-        TuiTheme::Carbon => KAIC_WORDMARK_DARK_SVG,
-        TuiTheme::Bone => KAIC_WORDMARK_LIGHT_SVG,
-    };
-    slot.get_or_init(|| {
-        let img = render_svg_dynamic_image(svg, 420).ok()?;
-        let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .ok()?;
-        Some(base64_encode(&png))
-    })
-    .as_deref()
+    slot.get_or_init(|| render_svg_2k_png(svg, WORDMARK_TARGET_WIDTH_PX))
+        .as_ref()
+}
+
+/// Вычисляет высоту в строках и точную ширину в колонках терминала для сохранения пропорции `190:64`
+/// с учётом фактического соотношения сторон ячейки шрифта (`TIOCGWINSZ`).
+fn compute_wordmark_cells(cols: usize, aspect: f32, cell_aspect: f32) -> (usize, usize) {
+    let mut h_cells = if cols >= 88 { 4usize } else { 3usize };
+    let mut w_cells = ((h_cells as f32) * cell_aspect * aspect).ceil() as usize;
+    // Оставляем минимум 40 колонок под правую текстовую колонку приветствия
+    if cols.saturating_sub(w_cells + 5) < 40 && h_cells > 3 {
+        h_cells = 3;
+        w_cells = ((h_cells as f32) * cell_aspect * aspect).ceil() as usize;
+    }
+    if cols.saturating_sub(w_cells + 5) < 34 && h_cells > 2 {
+        h_cells = 2;
+        w_cells = ((h_cells as f32) * cell_aspect * aspect).ceil() as usize;
+    }
+    (w_cells.max(12), h_cells)
 }
 
 /// Рендерит официальный знак KAIC с учётом темы (`Carbon` / `Bone`), ширины терминала и протокола.
@@ -212,19 +370,25 @@ pub fn render_official_logo(
 
     match protocol {
         LogoProtocol::KittyGraphics if cols >= 72 => {
-            if let Some(b64) = wordmark_png_base64(theme) {
-                let w_cells = 16usize;
-                let h_cells = 4usize;
-                // Разбиваем payload чанками <= 4096 байт по спецификации Kitty graphics protocol
-                let bytes = b64.as_bytes();
-                let mut seq = String::with_capacity(b64.len() + 128);
+            if let Some(wm) = wordmark_png_2k(theme) {
+                let aspect = if wm.height_px > 0 {
+                    wm.width_px as f32 / wm.height_px as f32
+                } else {
+                    WORDMARK_ASPECT_RATIO
+                };
+                let (w_cells, h_cells) =
+                    compute_wordmark_cells(cols, aspect, terminal_cell_aspect());
+                // Передаём ТОЛЬКО `r={h_cells}` без `c=...` — Kitty/Ghostty сохраняет точные
+                // пропорции 2K PNG (190:64) без какого-либо горизонтального сжатия!
+                let bytes = wm.png_b64.as_bytes();
+                let mut seq = String::with_capacity(wm.png_b64.len() + 256);
                 let chunks: Vec<&[u8]> = bytes.chunks(4096).collect();
                 for (i, ch) in chunks.iter().enumerate() {
                     let more = if i + 1 < chunks.len() { 1 } else { 0 };
                     let s = std::str::from_utf8(ch).unwrap_or("");
                     if i == 0 {
                         seq.push_str(&format!(
-                            "\x1b_Ga=T,f=100,c={w_cells},r={h_cells},C=1,q=2,m={more};{s}\x1b\\"
+                            "\x1b_Ga=T,f=100,r={h_cells},C=1,q=2,m={more};{s}\x1b\\"
                         ));
                     } else {
                         seq.push_str(&format!("\x1b_Gm={more};{s}\x1b\\"));
@@ -243,11 +407,17 @@ pub fn render_official_logo(
             }
         }
         LogoProtocol::Iterm2Inline if cols >= 72 => {
-            if let Some(b64) = wordmark_png_base64(theme) {
-                let w_cells = 16usize;
-                let h_cells = 4usize;
+            if let Some(wm) = wordmark_png_2k(theme) {
+                let aspect = if wm.height_px > 0 {
+                    wm.width_px as f32 / wm.height_px as f32
+                } else {
+                    WORDMARK_ASPECT_RATIO
+                };
+                let (w_cells, h_cells) =
+                    compute_wordmark_cells(cols, aspect, terminal_cell_aspect());
                 let seq = format!(
-                    "\x1b]1337;File=inline=1;width={w_cells};height={h_cells};preserveAspectRatio=1:{b64}\x07"
+                    "\x1b]1337;File=inline=1;width=auto;height={h_cells};preserveAspectRatio=1:{}\x07",
+                    wm.png_b64
                 );
                 let mut lines = Vec::with_capacity(h_cells);
                 lines.push(seq);
@@ -261,7 +431,14 @@ pub fn render_official_logo(
                 };
             }
         }
+        LogoProtocol::MonoHalfBlock => {
+            return render_mono_halfblock_mark(color, theme);
+        }
         _ => {}
+    }
+
+    if theme == TuiTheme::Obsidian {
+        return render_mono_halfblock_mark(color, theme);
     }
 
     render_halfblock_mark(color, theme)
@@ -287,8 +464,11 @@ fn ansi16_bg(cell: MarkCell) -> &'static str {
     }
 }
 
-fn render_halfblock_mark(color: ColorMode, theme: TuiTheme) -> RenderedLogo {
-    let grid = rasterized_mark_grid();
+fn render_halfblock_grid(
+    grid: &[[MarkCell; GRID_SIDE]; GRID_SIDE],
+    color: ColorMode,
+    theme: TuiTheme,
+) -> RenderedLogo {
     let surface = theme_tokens(theme).surface_0;
     let rows_count = GRID_SIDE / 2;
     let mut lines = Vec::with_capacity(rows_count);
@@ -358,6 +538,14 @@ fn render_halfblock_mark(color: ColorMode, theme: TuiTheme) -> RenderedLogo {
     }
 }
 
+fn render_halfblock_mark(color: ColorMode, theme: TuiTheme) -> RenderedLogo {
+    render_halfblock_grid(rasterized_mark_grid(), color, theme)
+}
+
+fn render_mono_halfblock_mark(color: ColorMode, theme: TuiTheme) -> RenderedLogo {
+    render_halfblock_grid(rasterized_mono_grid(theme.is_light()), color, theme)
+}
+
 /// Официальный текстовый wordmark `KAIC` с цветами дизайн-системы `Desige/kaic-palette.json`.
 pub fn render_wordmark_inline(color: ColorMode, theme: TuiTheme) -> String {
     if color == ColorMode::Plain {
@@ -399,23 +587,32 @@ mod tests {
 
     #[test]
     fn kitty_and_iterm2_protocols_encode_official_wordmark_svg_and_plain_has_no_ansi() {
+        let wm_dark = wordmark_png_2k(TuiTheme::Carbon).expect("2K dark wordmark PNG");
+        assert_eq!(wm_dark.width_px, 2048);
+        assert_eq!(wm_dark.height_px, 690);
+        let ratio = wm_dark.width_px as f32 / wm_dark.height_px as f32;
+        assert!((ratio - WORDMARK_ASPECT_RATIO).abs() < 0.01);
+
         let kitty = render_official_logo(
             ColorMode::TrueColor,
             TuiTheme::Carbon,
             LogoProtocol::KittyGraphics,
-            100,
+            110,
         );
         assert!(kitty.includes_wordmark);
-        assert!(kitty.lines[0].starts_with("\x1b_Ga=T,f=100"));
+        assert!(kitty.lines[0].starts_with("\x1b_Ga=T,f=100,r="));
+        // Критично: в Kitty-команде не должно быть принудительного `c=...`, сжимающего логотип!
+        assert!(!kitty.lines[0].contains(",c="));
+        assert!(kitty.width_cols >= 22);
 
         let iterm = render_official_logo(
             ColorMode::TrueColor,
             TuiTheme::Bone,
             LogoProtocol::Iterm2Inline,
-            100,
+            110,
         );
         assert!(iterm.includes_wordmark);
-        assert!(iterm.lines[0].starts_with("\x1b]1337;File=inline=1"));
+        assert!(iterm.lines[0].starts_with("\x1b]1337;File=inline=1;width=auto;height="));
 
         let plain = render_official_logo(
             ColorMode::Plain,
@@ -425,5 +622,25 @@ mod tests {
         );
         assert_eq!(plain.lines, vec!["[▸▸▸]".to_string()]);
         assert!(!plain.lines[0].contains('\x1b'));
+
+        let mono_dark = render_official_logo(
+            ColorMode::TrueColor,
+            TuiTheme::Carbon,
+            LogoProtocol::MonoHalfBlock,
+            100,
+        );
+        assert_eq!(mono_dark.width_cols, 10);
+        assert_eq!(mono_dark.lines.len(), 5);
+        assert!(!mono_dark.includes_wordmark);
+        assert!(mono_dark.lines.join("\n").contains("244;241;236"));
+
+        let mono_bone = render_official_logo(
+            ColorMode::TrueColor,
+            TuiTheme::Bone,
+            LogoProtocol::MonoHalfBlock,
+            100,
+        );
+        assert_eq!(mono_bone.lines.len(), 5);
+        assert!(mono_bone.lines.join("\n").contains("11;11;12"));
     }
 }

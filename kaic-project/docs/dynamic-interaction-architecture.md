@@ -4,7 +4,7 @@
 
 **Режим динамического взаимодействия (мульти-курсоры и виртуальные клавиатуры) ВЫКЛЮЧЕН ПО УМОЛЧАНИЮ** во всех точках входа:
 - GUI (`eframe/egui`): `ChatOptions::dynamic_interaction_enabled = false`;
-- Нативный TUI (`kaic-studio tui`): `TuiConfig::dynamic_interaction = false` (переключение только явной командой `/dynamic on`);
+- Нативный TUI (`kaic-studio tui`): `TuiConfig::dynamic_interaction = false`. Команды `/dinamic on` и `/dinamic off` сохраняют выбор пользователя.
 - CLI (`kaic-studio agent run`): `AgentLimits::default().dynamic_interaction_enabled = false` (включение только явным флагом `--dynamic-interaction`).
 
 Пока режим выключен:
@@ -19,7 +19,7 @@
   - На `x86_64` используется inline ASM (`lock cmpxchg`, `lock and`, `xchg` с неявным `LOCK`), SSE2 (`asm_count_byte`, `asm_common_prefix_len`) и `lfence + rdtsc`.
   - Для не-`x86_64` архитектур (включая ARM64 и прочие целевые сборки без x86_64) реализован идентичный переносимый Rust-fallback (`AtomicU32` + скалярный поиск) — подтверждено тестом `portable_fallback_matches_x86_64_asm_for_all_edge_cases`.
 - **Границы файловых операций**: динамические правки (`LiveEditOp`) выполняются строго внутри канонического workspace через `openat(O_NOFOLLOW)` и `renameat`, с эксклюзивной блокировкой файла на одно место.
-- **Аварийный стоп**: `Esc` в TUI, `/dynamic stop`, кнопка стопа в GUI или `SeatManager::emergency_stop()` мгновенно сбрасывают аппаратный шлюз, отключают все места и снимают файловые блокировки.
+- **Остановка**: `Esc` в TUI отменяет текущий ход. `/dinamic off` отключает динамический режим и отменяет активный динамический ход. Кнопка аварийной остановки в GUI вызывает `SeatManager::emergency_stop()` и освобождает места и их блокировки.
 
 ## 3. Планируемые платформенные бэкенды (`planned / unavailable`)
 
@@ -38,4 +38,4 @@
 Для работы нескольких терминальных агентов в одном TTY/SSH-подключении без вмешательства в графический рабочий стол:
 1. Каждому пишущему или тестовому субагенту выделяется отдельная панель в изолированной пользовательской tmux-сессии (`tmux -CC new-session`).
 2. Права на запись команды в панель сопоставляются с `SeatManager` (`slot 0..3`) и требуют активного `dynamic_interaction_enabled = true`.
-3. `Esc` или `/dynamic stop` немедленно отключает канал управления контрольным клиентом (`detach-client`) и убивает процессную группу активной панели.
+3. При отмене активного хода канал управления отключается (`detach-client`), а процессная группа активной панели завершается.

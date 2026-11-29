@@ -779,8 +779,8 @@ impl Studio {
     }
 
     pub(super) fn refresh_models_catalog(&mut self) {
-        let (mut models, warnings) = catalog::discover(std::path::Path::new(catalog::MODEL_ROOT));
-        models.extend(hf::registered(&self.data));
+        let (mut models, warnings) =
+            catalog::discover_with_hf(std::path::Path::new(catalog::MODEL_ROOT), Some(&self.data));
         super::merge_media_models(&mut models, std::path::Path::new(catalog::MODEL_ROOT));
         if !self.hf.directory.is_empty() {
             super::merge_media_models(&mut models, std::path::Path::new(&self.hf.directory));

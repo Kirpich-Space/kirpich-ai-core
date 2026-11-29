@@ -54,7 +54,9 @@ KAIC clearly separates providers driven by **KAIC's native tool/policy/approval 
 | `claude` (`ClaudeCli`) | `External CLI` | Official `claude -p --output-format stream-json --permission-mode <plan\|acceptEdits>` (`--restricted` in read-only) | Build & mock CLI script tested |
 | `agy` (`AgyCli`) | `External CLI` | Official `agy --print --output-format stream-json --sandbox --mode <plan\|accept-edits>` | Build & mock CLI script tested |
 
-API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) are read only from environment variables in memory (`Secret`) and **never persisted** to `state.json`.
+API keys come from the environment or the TUI data directory's private `.env`. Provider keys are sent only to the matching scheme, host, and port. To authenticate to a custom endpoint, set `KAIC_OPENAI_API_ENDPOINT` with `KAIC_OPENAI_API_KEY`, or `KAIC_ANTHROPIC_API_ENDPOINT` with `KAIC_ANTHROPIC_API_KEY`.
+
+To send context to a remote provider, use `--allow-external` or enter `/consent on` in the TUI. Selecting a provider or saving its key does not grant this permission.
 
 ---
 

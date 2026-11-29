@@ -11,6 +11,12 @@ use crate::protocol::{BackendStatus, ModelStatus, Task, TaskRecovery, TaskStatus
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_INPUT: usize = 32 * 1024;
 
+#[derive(serde::Deserialize)]
+struct TaskSummaryPage {
+    tasks: Vec<Task>,
+    next: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Unauthorized,
@@ -190,6 +196,40 @@ impl ApiClient {
     pub async fn list_tasks(&self) -> Result<Vec<Task>, ApiError> {
         self.get("tasks").await
     }
+
+    pub async fn list_task_summaries(&self) -> Result<Vec<Task>, ApiError> {
+        let mut tasks = Vec::new();
+        let mut after = None;
+        loop {
+            let path = after.map_or_else(
+                || "task-summaries".to_string(),
+                |id: Uuid| format!("task-summaries?after={id}"),
+            );
+            let page: TaskSummaryPage = match self.get(&path).await {
+                Err(error) if after.is_none() && error.kind == ErrorKind::NotFound => {
+                    return self.list_tasks().await;
+                }
+                result => result?,
+            };
+            if page.next.is_some_and(|next| {
+                after.is_some_and(|previous| next <= previous)
+                    || page.tasks.last().map(|task| task.id) != Some(next)
+            }) {
+                return Err(ApiError::new(ErrorKind::Protocol));
+            }
+            tasks.extend(page.tasks);
+            let Some(next) = page.next else { break };
+            after = Some(next);
+        }
+        tasks.sort_unstable_by(|a, b| {
+            b.updated_at
+                .trim_end_matches('Z')
+                .cmp(a.updated_at.trim_end_matches('Z'))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tasks)
+    }
+
     pub async fn get_task(&self, id: Uuid) -> Result<Task, ApiError> {
         self.get(&format!("tasks/{id}")).await
     }

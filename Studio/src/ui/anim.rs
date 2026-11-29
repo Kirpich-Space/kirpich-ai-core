@@ -40,7 +40,7 @@ pub fn panel_t(ctx: &egui::Context, id: &str, open: bool) -> f32 {
 
 /// Инженерный кейкап для горячих клавиш (signature-деталь KAIC Studio).
 pub fn keycap(ui: &mut egui::Ui, label: &str) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     egui::Frame::new()
         .fill(pal.surface_2)
         .stroke(Stroke::new(1.0, pal.line))
@@ -59,7 +59,7 @@ pub fn keycap(ui: &mut egui::Ui, label: &str) {
 /// Оригинальный трёхкурсорный знак KAIC: спокойный в покое (без glow/качания),
 /// мягко реагирует на наведение и оживает каскадным движением курсоров во время генерации.
 pub fn animated_mark(ui: &mut egui::Ui, size: f32, busy: bool) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     let (alloc, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let time = ui.input(|i| i.time) as f32;
     let hovered = if time > 0.0 {
@@ -141,7 +141,7 @@ pub fn pulse_dot(ui: &mut egui::Ui, color: Color32, _breathing: bool, radar: boo
 
 /// Анимация ожидания ответа модели до первого токена: три ритмичные точки + бегущая полоска.
 pub fn thinking_wave(ui: &mut egui::Ui, status: &str) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     let time = ui.input(|i| i.time) as f32;
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
@@ -180,7 +180,7 @@ pub fn thinking_wave(ui: &mut egui::Ui, status: &str) {
 
 /// Живая мигающая каретка стриминга в конце ответа ассистента.
 pub fn streaming_cursor(ui: &mut egui::Ui) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     let time = ui.input(|i| i.time) as f32;
     let pulse = 0.5 + 0.5 * (time * TAU * 1.1).sin();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
@@ -203,7 +203,7 @@ pub fn tps_badge(
     live: bool,
     lang: super::i18n::Lang,
 ) {
-    let pal = palette::p();
+    let pal = palette::active(ui.ctx());
     let border = if live {
         with_alpha(pal.brand, 110)
     } else {

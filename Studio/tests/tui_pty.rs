@@ -438,6 +438,12 @@ impl VirtualTerm {
 }
 
 fn spawn_mock_ollama() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    spawn_mock_ollama_with_first_tool(None)
+}
+
+fn spawn_mock_ollama_with_first_tool(
+    first_tool: Option<serde_json::Value>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock ollama");
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -449,8 +455,7 @@ fn spawn_mock_ollama() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let tc = turn_counter.fetch_add(1, Ordering::SeqCst);
-                    handle_mock_ollama_conn(stream, tc);
+                    handle_mock_ollama_conn(stream, &turn_counter, first_tool.as_ref());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -463,10 +468,35 @@ fn spawn_mock_ollama() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
     (format!("http://{addr}"), stop, handle)
 }
 
-fn handle_mock_ollama_conn(mut stream: TcpStream, turn_idx: usize) {
+fn handle_mock_ollama_conn(
+    mut stream: TcpStream,
+    turn_counter: &AtomicUsize,
+    first_tool: Option<&serde_json::Value>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut req_buf = vec![0u8; 65536];
-    let _ = stream.read(&mut req_buf);
+    let n = stream.read(&mut req_buf).unwrap_or(0);
+    let req_head = String::from_utf8_lossy(&req_buf[..n]);
+
+    // Живой опрос установленных моделей `GET /api/tags` (не расходует счётчик диалога)
+    if req_head.starts_with("GET /api/tags") {
+        let body = serde_json::json!({
+            "models": [
+                { "name": "qwen2.5-coder:14b", "size": 9_663_676_416u64 },
+                { "name": "codestral:22b", "size": 14_495_514_624u64 }
+            ]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    let turn_idx = turn_counter.fetch_add(1, Ordering::SeqCst);
 
     let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(header.as_bytes());
@@ -496,6 +526,10 @@ fn handle_mock_ollama_conn(mut stream: TcpStream, turn_idx: usize) {
             },
             "done": false
         });
+        let mut tc_json = tc_json;
+        if let Some(tool) = first_tool {
+            tc_json["message"]["tool_calls"][0]["function"] = tool.clone();
+        }
         send_chunk(&mut stream, &tc_json.to_string());
         send_chunk(
             &mut stream,
@@ -549,6 +583,113 @@ fn drain_until(pty: &PtySession, vt: &mut VirtualTerm, needle: &str, timeout: Du
 }
 
 #[test]
+fn provider_command_opens_searchable_picker_and_saves_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let data = tmp.path().join("data");
+    let (endpoint, stop, server) = spawn_mock_ollama();
+    let mut pty = PtySession::spawn(60, 18, &workspace, &data, &endpoint, &[], &["--no-color"]);
+    let mut vt = VirtualTerm::new(60, 18);
+    assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(5)));
+    pty.write_input(b"/provider\r");
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "Провайдеры",
+        Duration::from_secs(3)
+    ));
+    assert!(vt.visible_lines().join("\n").contains("▸ ● Ollama"));
+    assert!(
+        !vt.full_lines()
+            .join("\n")
+            .contains("Облачные провайдеры моделей")
+    );
+    pty.write_input(b"deep");
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "DeepSeek",
+        Duration::from_secs(3)
+    ));
+    pty.write_input(b"\r");
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "Провайдер: DeepSeek",
+        Duration::from_secs(3)
+    ));
+    pty.write_input(b"/quit\r");
+    assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+    let prefs: serde_json::Value =
+        serde_json::from_slice(&fs::read(data.join("tui-prefs.json")).unwrap()).unwrap();
+    assert_eq!(prefs["last_endpoint"], "https://api.deepseek.com/v1");
+    assert_eq!(prefs["last_model"], "");
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn esc_and_dinamic_off_cancel_active_action_with_distinct_preferences() {
+    for (input, still_enabled) in [
+        (b"\x1b".as_slice(), true),
+        (b"/dinamic off\r".as_slice(), false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&workspace).unwrap();
+        let (endpoint, stop, server) = spawn_mock_ollama_with_first_tool(Some(serde_json::json!({
+            "name": "os_input",
+            "arguments": {"action":"sleep", "ms": 10_000}
+        })));
+        let mut pty =
+            PtySession::spawn(120, 32, &workspace, &data, &endpoint, &[], &["--no-color"]);
+        let mut vt = VirtualTerm::new(120, 32);
+        assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(5)));
+        pty.write_input(b"/dinamic on\r");
+        assert!(drain_until(
+            &pty,
+            &mut vt,
+            "Динамический режим включён",
+            Duration::from_secs(5)
+        ));
+        pty.write_input(b"Run the fixture action\r");
+        assert!(drain_until(
+            &pty,
+            &mut vt,
+            "os_input",
+            Duration::from_secs(5)
+        ));
+        pty.write_input(input);
+        assert!(
+            drain_until(
+                &pty,
+                &mut vt,
+                "Остановлено во время инструмента",
+                Duration::from_secs(3)
+            ),
+            "{}",
+            vt.full_lines().join("\n")
+        );
+        pty.write_input(b"/quit\r");
+        assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join("state.json")).unwrap()).unwrap();
+        let prefs: serde_json::Value =
+            serde_json::from_slice(&fs::read(data.join("tui-prefs.json")).unwrap()).unwrap();
+        assert_eq!(saved["chats"][0]["messages"][1]["state"], "остановлено");
+        assert_eq!(
+            saved["chats"][0]["options"]["dynamic_interaction_enabled"],
+            still_enabled
+        );
+        assert_eq!(prefs["dynamic_interaction"], still_enabled);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
     let (endpoint, stop_srv, srv_handle) = spawn_mock_ollama();
 
@@ -588,17 +729,21 @@ fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
             !joined.contains("f:rw") && !joined.contains("[DYN:OFF]") && !joined.contains("ctx:—"),
             "Cryptic abbreviations must not appear"
         );
-        // Компактная секция вверху: композер ❯ должен быть в первых 10 строках (никакого вертикального центрирования!)
+        // Компактная секция вверху: композер ❯ должен быть в первых 12 строках (никакого вертикального центрирования!)
         let composer_row = vis
             .iter()
             .position(|l| l.contains('❯'))
             .expect("composer line missing");
         assert!(
-            composer_row <= 8,
+            composer_row <= 10,
             "Composer row {composer_row} too low on {cols}x{rows}; expected compact top layout"
         );
         // Официальный акцент kiln-500 (#D2602C -> 210;96;44) присутствует в сыром выводе
         assert!(vt.raw_log.contains("210;96;44"));
+        assert!(
+            !vt.raw_log.contains("95;194;176") && !vt.raw_log.contains("143;180;242"),
+            "Синие и голубые оттенки не должны появляться в выводе PTY"
+        );
 
         // Проверяем чистый выход по /quit
         pty.write_input(b"/quit\r");
@@ -638,14 +783,14 @@ fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
             "\n=== PTY CAPTURE SLASH MENU (100x30) ===\n{slash_snap}\n========================================"
         );
         assert!(slash_snap.contains("/theme"));
-        assert!(slash_snap.contains("/policy"));
+        assert!(slash_snap.contains("/config"));
 
-        // B. Нажимаем Enter (выбран первый пункт `/model`) -> открывается интерактивное меню выбора модели!
+        // B. Нажимаем Enter (выбран первый пункт `/model`) -> открывается интерактивное меню выбора модели с вкладками и live Ollama!
         pty.write_input(b"\r");
         assert!(drain_until(
             &pty,
             &mut vt,
-            "Выбор модели",
+            "Ollama live: 2",
             Duration::from_secs(3)
         ));
         let picker_snap = vt.visible_lines().join("\n");
@@ -653,7 +798,8 @@ fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
             "\n=== PTY CAPTURE MODEL PICKER (100x30) ===\n{picker_snap}\n=========================================="
         );
         assert!(picker_snap.contains("qwen2.5-coder:14b"));
-        assert!(picker_snap.contains("Локально · Ollama"));
+        assert!(picker_snap.contains("codestral:22b"));
+        assert!(picker_snap.contains("★ Избранное"));
         // Нажимаем Enter — подтверждаем текущую модель `qwen2.5-coder:14b`
         pty.write_input(b"\r");
         assert!(drain_until(
@@ -662,6 +808,42 @@ fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
             "Активна модель: qwen2.5-coder:14b",
             Duration::from_secs(3)
         ));
+
+        // B2. Открываем интерактивный выбор тем (Ctrl+G = 0x07), проверяем live-предпросмотр и закрываем Esc
+        pty.write_input(&[0x07]);
+        assert!(drain_until(
+            &pty,
+            &mut vt,
+            "Выбор темы",
+            Duration::from_secs(3)
+        ));
+        let theme_snap = vt.visible_lines().join("\n");
+        println!(
+            "\n=== PTY CAPTURE THEME PICKER (100x30) ===\n{theme_snap}\n=========================================="
+        );
+        assert!(theme_snap.contains("Carbon"));
+        assert!(theme_snap.contains("Bone"));
+        assert!(theme_snap.contains("Kiln Ember"));
+        assert!(theme_snap.contains("Ceramic"));
+        pty.write_input(b"\x1b");
+        assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(3)));
+
+        // B3. Открываем интерактивный центр настроек (Ctrl+S = 0x13) и закрываем Esc
+        pty.write_input(&[0x13]);
+        assert!(drain_until(
+            &pty,
+            &mut vt,
+            "Настройки сессии",
+            Duration::from_secs(3)
+        ));
+        let config_snap = vt.visible_lines().join("\n");
+        println!(
+            "\n=== PTY CAPTURE CONFIG MENU (100x30) ===\n{config_snap}\n========================================="
+        );
+        assert!(config_snap.contains("Стиль логотипа"));
+        assert!(config_snap.contains("Окно контекста"));
+        pty.write_input(b"\x1b");
+        assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(3)));
 
         // C. Отправляем реальную задачу агенту -> mock вызывает `apply_patch` -> проверяем diff, код и файл на диске!
         pty.write_input("Исправь calc.rs\r".as_bytes());

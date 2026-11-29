@@ -2,13 +2,13 @@
 use crate::{
     agent::{
         AgentEvent, AgentLimits, AgentPolicy, AgentStreamEvent, AnthropicApiBackend,
-        ApprovalDecision, ApprovalGate, CodexCliConfig, ContextMetrics, ExecPolicy,
-        ManagedServerBackend, OllamaBackend, OpenAiCompatBackend, PendingApproval, ProviderKind,
-        SubtaskRecord, run_agent_with_policies, run_agy_cli, run_claude_cli, run_codex_cli,
+        ApprovalDecision, ApprovalGate, ContextMetrics, ExecPolicy, ManagedServerBackend,
+        OllamaBackend, OpenAiCompatBackend, PendingApproval, ProviderKind, SubtaskRecord,
+        run_agent_with_backend, run_agent_with_policies,
     },
     catalog::{Model, ModelKind},
     kaic::{KaicClient, Secret, Task, TaskPhase, task_phase},
-    llama::ManagedServer,
+    llama::{ActiveBackend, ComputeDevice, ManagedServer},
     media::{ComfyClient, MediaRecord},
     network::{Cancel, LocalEndpoint},
     sd_cpp,
@@ -30,6 +30,7 @@ pub enum Job {
         chat: Uuid,
         model: Model,
         context: u32,
+        device: ComputeDevice,
         messages: Vec<Message>,
         max_tokens: u32,
     },
@@ -37,6 +38,7 @@ pub enum Job {
         chat: Uuid,
         model: Model,
         context: u32,
+        device: ComputeDevice,
         workspace: PathBuf,
         policy: AgentPolicy,
         exec_policy: ExecPolicy,
@@ -65,6 +67,7 @@ pub enum Job {
         policy: AgentPolicy,
         task: String,
         external_consent: bool,
+        dynamic_interaction: bool,
         model: Option<String>,
     },
     GenerateMedia {
@@ -190,12 +193,17 @@ impl Worker {
                 let result:Result<()>=async {
           if c.is_cancelled(){bail!("Операция остановлена до отправки");}
           match job {
-            Job::Direct{chat,model,context,messages,max_tokens}=>{
+            Job::Direct{chat,model,context,device,messages,max_tokens}=>{
               let effective=if context==0{crate::catalog::live_profile(&model.repo)?.context}else{context};
-              if !server.as_mut().is_some_and(|s|s.matches(&model,effective)) {
+              if !server.as_mut().is_some_and(|s|s.matches_with_device(&model,effective,device)) {
                 server.take();emit(Event::Loaded(None));emit(Event::Status(format!("Загрузка {}…",model.alias())));
-                server=Some(ManagedServer::start(&model,context,&c).await?);
-                emit(Event::Loaded(Some(model.alias().into())));
+                let srv = ManagedServer::start_with_device(&model,context,device,&c,|st|emit(Event::Status(st))).await?;
+                let loaded_lbl = if srv.backend.is_cpu() { format!("{} [CPU]", model.alias()) } else { model.alias().into() };
+                emit(Event::Loaded(Some(loaded_lbl)));
+                if let ActiveBackend::CpuFallback { ref reason } = srv.backend {
+                  emit(Event::Status(format!("Автопереход на CPU ({reason})")));
+                }
+                server=Some(srv);
               }
               emit(Event::Status("Модель отвечает…".into()));
               let mut limited=false;
@@ -238,15 +246,33 @@ impl Worker {
               }
               emit(Event::Status(if limited{"Достигнут лимит токенов; сохранён неполный ответ"}else{"Ответ завершён"}.into()));
             },
-            Job::AgentLocal{chat,model,context,workspace,policy,exec_policy,task,prior_messages,limits}=>{
-              let effective=if context==0{crate::catalog::live_profile(&model.repo)?.context}else{context};
-              if !server.as_mut().is_some_and(|s|s.matches(&model,effective)) {
+            Job::AgentLocal{chat,model,context,device,workspace,policy,exec_policy,task,prior_messages,mut limits}=>{
+              let mut start_ctx = context;
+              let effective=if context==0{
+                let prof_ctx = crate::catalog::live_profile(&model.repo)?.context;
+                if prof_ctx < 8192 {
+                  start_ctx = 8192;
+                  8192
+                } else {
+                  prof_ctx
+                }
+              } else {
+                context
+              };
+              if !server.as_mut().is_some_and(|s|s.matches_with_device(&model,effective,device)) {
                 server.take();emit(Event::Loaded(None));emit(Event::Status(format!("Загрузка {}…",model.alias())));
-                server=Some(ManagedServer::start(&model,context,&c).await?);
-                emit(Event::Loaded(Some(model.alias().into())));
+                let srv = ManagedServer::start_with_device(&model,start_ctx,device,&c,|st|emit(Event::Status(st))).await?;
+                let loaded_lbl = if srv.backend.is_cpu() { format!("{} [CPU]", model.alias()) } else { model.alias().into() };
+                emit(Event::Loaded(Some(loaded_lbl)));
+                if let ActiveBackend::CpuFallback { ref reason } = srv.backend {
+                  emit(Event::Status(format!("Автопереход на CPU ({reason})")));
+                }
+                server=Some(srv);
               }
               let (gate, pump_done, pump) = spawn_approval_pump(approval_rx.clone(), c.clone());
-              let mut backend = ManagedServerBackend::new(server.as_mut().unwrap(), model.alias().into());
+              let srv_ref = server.as_mut().unwrap();
+              limits.max_context_tokens = srv_ref.profile.context as usize;
+              let mut backend = ManagedServerBackend::new(srv_ref, model.alias().into());
               let res = run_agent_with_policies(
                 &mut backend,
                 &workspace,
@@ -268,44 +294,56 @@ impl Worker {
             Job::AgentRemoteApi{chat,provider,endpoint,model,context,workspace,policy,exec_policy,external_consent,task,prior_messages,limits}=>{
               let (gate, pump_done, pump) = spawn_approval_pump(approval_rx.clone(), c.clone());
               let mut sink = |ev| forward_agent_stream(chat, ev, &emit);
-              let res = match provider {
+              let res = async { match provider {
                 ProviderKind::OllamaLocal => {
                   let mut backend = OllamaBackend::new(&endpoint, model, context)?;
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 ProviderKind::OpenAiCompat => {
-                  let api_key = env_secret(&["KAIC_OPENAI_API_KEY", "OPENAI_API_KEY"]);
+                  let api_key = crate::agent::resolve_api_key_for_endpoint(provider, &endpoint, None);
                   let mut backend = OpenAiCompatBackend::new(&endpoint, model, api_key, external_consent)?;
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 ProviderKind::AnthropicApi => {
-                  let api_key = env_secret(&["KAIC_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"]).unwrap_or_default();
+                  let api_key = crate::agent::resolve_api_key_for_endpoint(provider, &endpoint, None).unwrap_or_default();
                   let mut backend = AnthropicApiBackend::new(&endpoint, model, api_key, external_consent)?;
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 other => bail!("Неожиданный HTTP-провайдер агента: {}", other.label_ru()),
-              };
+              } }.await;
               pump_done.store(true, Ordering::SeqCst);
               let _ = pump.join();
               emit(Event::ApprovalCleared(chat));
               let run = res?;
               emit_agent_run_status(None, &run, &emit);
             },
-            Job::AgentExternalCli{chat,provider,workspace,policy,task,external_consent,model}=>{
+            Job::AgentExternalCli{chat,provider,workspace,policy,task,external_consent,dynamic_interaction,model}=>{
               let (gate, pump_done, pump) = spawn_approval_pump(approval_rx.clone(), c.clone());
-              let cfg = CodexCliConfig {
-                workspace,
-                prompt: task,
-                policy,
-                external_consent,
-                model,
-              };
               let mut sink = |ev| forward_agent_stream(chat, ev, &emit);
-              let res = match provider {
-                ProviderKind::CodexCli => run_codex_cli(cfg, &c, &gate, &mut sink).await,
-                ProviderKind::ClaudeCli => run_claude_cli(cfg, &c, &gate, &mut sink).await,
-                ProviderKind::AgyCli => run_agy_cli(cfg, &c, &gate, &mut sink).await,
-                other => bail!("Неожиданный внешний CLI-провайдер: {}", other.label_ru()),
+              let res = match crate::agent::CliModelBackend::new(
+                provider,
+                model,
+                crate::agent::ReasoningEffort::Auto,
+                workspace.clone(),
+                external_consent,
+              ) {
+                Ok(mut backend) => {
+                  let mut limits = AgentLimits::unlimited();
+                  limits.dynamic_interaction_enabled = dynamic_interaction;
+                  run_agent_with_backend(
+                    &mut backend,
+                    &workspace,
+                    &task,
+                    &[],
+                    policy,
+                    limits,
+                    &c,
+                    &gate,
+                    &mut sink,
+                  )
+                  .await
+                }
+                Err(e) => Err(e),
               };
               pump_done.store(true, Ordering::SeqCst);
               let _ = pump.join();
@@ -478,18 +516,6 @@ fn preview(path: &std::path::Path) -> Result<(usize, usize, Vec<u8>)> {
     reader.limits(limits);
     let im = reader.decode()?.thumbnail(1400, 1000).to_rgba8();
     Ok((im.width() as usize, im.height() as usize, im.into_raw()))
-}
-
-fn env_secret(names: &[&str]) -> Option<Secret> {
-    for name in names {
-        if let Ok(val) = std::env::var(name) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(Secret::new(trimmed.to_string()));
-            }
-        }
-    }
-    None
 }
 
 fn spawn_approval_pump(
@@ -668,6 +694,7 @@ mod admission_tests {
                 chat: Uuid::new_v4(),
                 model,
                 context: 0,
+                device: ComputeDevice::Auto,
                 messages: vec![Message::user("Короткий запрос".into())],
                 max_tokens: 64,
             })

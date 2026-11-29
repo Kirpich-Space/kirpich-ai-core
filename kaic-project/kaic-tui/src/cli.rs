@@ -115,7 +115,7 @@ pub async fn run(args: Vec<String>) -> u8 {
             }
             Action::Models => print_models(&client.list_models().await?)?,
             Action::LocalModels => print_local_models(&client.local_models().await?)?,
-            Action::Tasks => print_tasks(&client.list_tasks().await?)?,
+            Action::Tasks => print_tasks(&client.list_task_summaries().await?)?,
             Action::Show(id) => print_task(&client.get_task(id).await?, 0)?,
             Action::Send(text) => print_task(&client.create_task(&text).await?, 0)?,
         }
@@ -397,7 +397,7 @@ impl Session {
     }
 
     async fn refresh(&mut self) -> Result<(), ApiError> {
-        let tasks = self.client.list_tasks().await?;
+        let tasks = self.client.list_task_summaries().await?;
         let status = self.client.status().await?;
         let models = self.client.list_models().await?;
         self.app.receive_snapshot(tasks, status, models);

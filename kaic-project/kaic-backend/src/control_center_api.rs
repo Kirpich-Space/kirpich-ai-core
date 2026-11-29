@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -173,6 +173,7 @@ pub fn build_router(state: AppState, token: crate::control_auth::ControlToken) -
 
     axum::Router::new()
         .route("/tasks", get(list_tasks).post(create_task))
+        .route("/task-summaries", get(list_task_summaries))
         .route("/tasks/:id", get(get_task))
         .route("/tasks/:id/continue", post(continue_task))
         .route("/tasks/:id/pause", post(pause_task))
@@ -253,6 +254,35 @@ async fn shutdown_signal() {
 
 async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, ApiError> {
     Ok(Json(state.task_store.list().await?))
+}
+
+#[derive(Deserialize)]
+struct TaskSummaryQuery {
+    after: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct TaskSummaryPage {
+    tasks: Vec<Task>,
+    next: Option<Uuid>,
+}
+
+async fn list_task_summaries(
+    State(state): State<AppState>,
+    Query(query): Query<TaskSummaryQuery>,
+) -> Result<Json<TaskSummaryPage>, ApiError> {
+    const PAGE_SIZE: u32 = 64;
+    let mut tasks = state
+        .task_store
+        .list_summaries(query.after, PAGE_SIZE + 1)
+        .await?;
+    let next = if tasks.len() > PAGE_SIZE as usize {
+        tasks.pop();
+        tasks.last().map(|task| task.id)
+    } else {
+        None
+    };
+    Ok(Json(TaskSummaryPage { tasks, next }))
 }
 
 /// Тело запроса на создание новой задачи.
@@ -2373,6 +2403,62 @@ mod tests {
             },
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn task_summaries_page_without_exporting_long_transcripts() {
+        let (state, _dir) = pipeline_fixture(0);
+        let mut ids = Vec::new();
+        for _ in 0..65 {
+            ids.push(state.task_store.create("Simple").await.unwrap().id);
+        }
+        ids.sort_unstable();
+        let text = "а".repeat(1_100_000);
+        state
+            .task_store
+            .append_context(
+                ids[0],
+                ContextEntry {
+                    role: "user".into(),
+                    content: text.clone(),
+                    at: Utc::now(),
+                    tool_call_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let Ok(Json(first)) = list_task_summaries(
+            State(state.clone()),
+            Query(TaskSummaryQuery { after: None }),
+        )
+        .await
+        else {
+            panic!("первая страница недоступна");
+        };
+        assert_eq!(first.next, Some(ids[63]));
+        assert_eq!(
+            first.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            ids[..64]
+        );
+        assert!(first.tasks.iter().all(|t| t.context.is_empty()));
+        let Ok(Json(second)) = list_task_summaries(
+            State(state.clone()),
+            Query(TaskSummaryQuery { after: first.next }),
+        )
+        .await
+        else {
+            panic!("вторая страница недоступна");
+        };
+        assert!(second.next.is_none());
+        assert_eq!(
+            second.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            ids[64..]
+        );
+        assert_eq!(
+            state.task_store.get(ids[0]).await.unwrap().unwrap().context[0].content,
+            text
+        );
     }
 
     async fn status_of(state: &AppState, id: Uuid) -> TaskStatus {
