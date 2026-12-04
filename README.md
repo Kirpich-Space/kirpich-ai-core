@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">100% Native Rust AI Agent Environment — Terminal UI, CLI (NDJSON), and Native GUI.</h3>
+<h3 align="center">100% Native Rust AI Agent Environment — Terminal UI and CLI (NDJSON).</h3>
 
 <p align="center">
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue?labelColor=141416"></a>
@@ -24,19 +24,19 @@ Instead of emitting static one-shot plans, KAIC iterates inside your workspace �
   <img alt="KAIC Native Rust Architecture" src="Desige/kaic-architecture.svg" width="960">
 </p>
 
-> **Pure Rust Migration Complete.** Electron, React, TypeScript, JavaScript, Node.js, and WebView wrappers have been eliminated from the active repository. Use `kaic-studio tui` for an interactive Claude Code-inspired terminal UI (and automatic headless TTY fallback), `kaic-studio agent run --json` for CLI/automation/messenger bridges, and optional `kaic-studio gui` (`eframe/egui`) on desktop.
+> **Pure Rust Migration Complete.** Electron, React, TypeScript, JavaScript, Node.js, and WebView wrappers have been eliminated from the active repository. Use `kaic` for the terminal harness and `kaic run --ndjson` for automation.
 
-**Target OS scope: Linux and FreeBSD.** Verified on **Linux x86_64** (POSIX terminal, kernel `openat(O_NOFOLLOW)`, `prctl`, `/proc/net/tcp`). **FreeBSD** adapters (`procctl`, `sockstat`, POSIX `termios`) are implemented in [`Studio/src/platform.rs`](Studio/src/platform.rs) but **not yet runtime-tested** on a live FreeBSD host.
+**Target OS scope: Linux and FreeBSD.** Verified on **Linux x86_64** (POSIX terminal, kernel `openat(O_NOFOLLOW)`, `prctl`, `/proc/net/tcp`). **FreeBSD** adapters (`procctl`, `sockstat`, POSIX `termios`) are implemented in [`Harness/src/platform.rs`](Harness/src/platform.rs) but **not yet runtime-tested** on a live FreeBSD host.
 
 ---
 
-## Native Terminal UI (`kaic-studio tui`)
+## Native Terminal UI (`kaic`)
 
 Built natively on POSIX `termios` + `libc::poll` + `SIGWINCH` with zero external TUI dependencies (`TrueColor`, `ANSI-16`, and `NO_COLOR`/`--no-color` plain mode):
 
 - **Minimalist workspace layout**: compact Kich welcome banner, single-line header (`provider`, `origin`, `model`, `ctx%`, policies, `[DYN:OFF]`), scrollable transcript, multiline composer (`Ctrl+J` / `Shift+Enter` / `Alt+Enter` + bracketed paste).
 - **Real-time workflow UX**: live streaming text deltas, native syntax highlighting in code blocks (`rust`, `python`, `c`/`cpp`, `sh`, `json`, `asm`), collapsible tool execution cards (`Ctrl+O` / `Ctrl+T` / `/toggle`), inline colorized unified diffs, and subtask status.
-- **Reliability & safety**: slash-command autocomplete (`Tab` / `Up` / `Down`), persistent command history (`tui-history.json`) and shared GUI/TUI sessions (`state.json`), modal HITL approval bar (`[y]` approve once / `[n]` deny / `[Esc]` cancel; bare `Enter` never approves), ANSI escape stripping on untrusted outputs, and instant `Esc` cancellation.
+- **Reliability & safety**: slash-command autocomplete (`Tab` / `Up` / `Down`), persistent command history (`tui-history.json`) and terminal sessions (`state.json`), modal HITL approval bar (`[y]` approve once / `[n]` deny / `[Esc]` cancel; bare `Enter` never approves), ANSI escape stripping on untrusted outputs, and instant `Esc` cancellation.
 
 ---
 
@@ -64,26 +64,23 @@ To send context to a remote provider, use `--allow-external` or enter `/consent 
 
 ```bash
 # Build and run CPU test suites across all active Rust crates
-cargo build --manifest-path Studio/Cargo.toml --locked
-cargo test --manifest-path Studio/Cargo.toml --locked
+cargo build --manifest-path Harness/Cargo.toml --locked
+cargo test --manifest-path Harness/Cargo.toml --locked
 cargo test --manifest-path kaic-project/kaic-backend/Cargo.toml --locked
 cargo test --manifest-path kaic-project/kaic-tui/Cargo.toml --locked
 
 # Launch Native Terminal UI (also automatic when DISPLAY and WAYLAND_DISPLAY are unset)
-./Studio/target/debug/kaic-studio tui --workspace /abs/path/to/project
+./Harness/target/debug/kaic --workspace /abs/path/to/project
 
 # Run headless NDJSON agent turn
-./Studio/target/debug/kaic-studio agent run \
+./Harness/target/debug/kaic run \
   --workspace /abs/path/to/project \
   --provider ollama \
   --model qwen2.5-coder:14b \
   --policy workspace-write \
   --exec-policy confirm-user-code \
   --task "Fix failing unit test via apply_patch and verify with run_check" \
-  --json
-
-# Launch optional native Rust GUI (eframe/egui)
-./Studio/target/debug/kaic-studio gui
+  --ndjson
 ```
 
 ---
@@ -98,6 +95,6 @@ cargo test --manifest-path kaic-project/kaic-tui/Cargo.toml --locked
 
 ## License
 
-Licensed under **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) and [`Studio/THIRD_PARTY_NOTICES`](Studio/THIRD_PARTY_NOTICES).
+Licensed under **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) and [`Harness/THIRD_PARTY_NOTICES`](Harness/THIRD_PARTY_NOTICES).
 
 **Author**: Kirpich Space Company — native Rust engineering tools alongside [EmbedIDE](https://github.com/Kirpich-Space/EmbedIDE).

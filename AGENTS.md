@@ -2,12 +2,11 @@
 
 ## Структура проекта
 
-Активный код написан на **Rust** (с локальным x86_64 inline ASM в `Studio/src/agent/asm_accel.rs` и переносимым Rust fallback) без Electron, React, TypeScript и Node.js:
+Активный код написан на **Rust** (с локальным x86_64 inline ASM в `Harness/src/agent/asm_accel.rs` и переносимым Rust fallback) без Electron, React, TypeScript и Node.js:
 
-- `Studio/` (`kaic-studio`, Rust edition 2024) — единый нативный бинарник:
-  - `src/tui/` — нативный минималистичный терминальный интерфейс (`kaic-studio tui`, автоматический fallback без `DISPLAY`/`WAYLAND_DISPLAY`, без внешних TUI-крейтов).
+- `Harness/` (`kaic-harness`, Rust edition 2024) — единый нативный бинарник:
+  - `src/tui/` — нативный минималистичный терминальный интерфейс (`kaic`, без внешних TUI-крейтов).
   - `src/agent/` — агентный runtime: политики файлов (`openat O_NOFOLLOW`) и кода (`ExecPolicy`), провайдеры (`LocalLlama`, `OllamaLocal`, `OpenAiCompat`, `AnthropicApi`, `CodexCli`, `ClaudeCli`, `AgyCli`), адаптеры парсера и JSON-схем (`tool_parser.rs`), управление контекстом (`context.rs`), субагенты (`subagents.rs`), места (`workspace_live.rs` + `asm_accel.rs`, динамический режим выключен по умолчанию).
-  - `src/ui/` — опциональный нативный графический интерфейс `eframe/egui` (`kaic-studio gui`).
   - `src/platform.rs` — POSIX-адаптеры процессов и сокетов для Linux и FreeBSD (runtime FreeBSD не тестировался).
 - `kaic-project/`:
   - `kaic-backend/src/` — Rust HTTP API контрольного центра, Scheduler, Task Store, MCP и медиа-пайплайн. Конфигурация — в `config/`.
@@ -19,11 +18,11 @@
 
 ## Сборка, проверки и запуск
 
-Команды для `Studio` (Rust edition 2024):
+Команды для `Harness` (Rust edition 2024):
 
 ```bash
-cargo build --manifest-path Studio/Cargo.toml --locked
-cargo test --manifest-path Studio/Cargo.toml --locked
+cargo build --manifest-path Harness/Cargo.toml --locked
+cargo test --manifest-path Harness/Cargo.toml --locked
 ```
 
 Запуск инференса `LocalLlama` требует установленного `llama-server` и проверенного локального GGUF-каталога; TUI/CLI для Ollama, OpenAI-compat, Anthropic API и внешних CLI работают без локального GGUF.
@@ -41,7 +40,7 @@ cargo test --manifest-path kaic-project/kaic-tui/Cargo.toml --locked
 ## Стиль и именование
 
 Rust: четыре пробела, `snake_case` для функций и модулей, `PascalCase` для типов. Проверяйте форматирование:
-- в `Studio/`: `rustfmt --edition 2024 --check src/<module>.rs`
+- в `Harness/`: `rustfmt --edition 2024 --check src/<module>.rs`
 - в `kaic-project/*/`: `rustfmt --edition 2021 --check src/<module>.rs`
 
 ## Тестирование

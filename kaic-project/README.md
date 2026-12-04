@@ -1,6 +1,6 @@
 # KAIC Project — Rust Control Center & Standalone CLI/Experiments
 
-> Миграция на нативный Rust завершена: устаревший каталог `kaic-ui/` (Electron / React / TypeScript / Node.js) удалён. Основной объединённый бинарник с нативным TUI, агентным runtime (7 провайдеров) и опциональным GUI находится в [`../Studio/`](../Studio/).
+> Миграция на нативный Rust завершена: устаревший каталог `kaic-ui/` (Electron / React / TypeScript / Node.js) удалён. Терминальный бинарник KAIC с агентным runtime находится в [`../Harness/`](../Harness/).
 
 ## Активные компоненты
 
@@ -21,4 +21,4 @@ export KAIC_CONTROL_TOKEN="<секрет_минимум_16_символов>"
 cargo run --manifest-path kaic-backend/Cargo.toml --locked
 ```
 
-Для интерактивной работы с локальными (`llama.cpp`, Ollama), OpenAI-совместимыми, Anthropic и внешними CLI-агентами (`codex`, `claude`, `agy`) используйте [`kaic-studio tui`](../Studio/README.md).
+Для интерактивной работы с локальными (`llama.cpp`, Ollama), OpenAI-совместимыми, Anthropic и внешними CLI-агентами (`codex`, `claude`, `agy`) используйте [`kaic`](../Harness/README.md).

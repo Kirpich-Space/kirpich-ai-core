@@ -4,15 +4,15 @@
 
 **Режим динамического взаимодействия (мульти-курсоры и виртуальные клавиатуры) ВЫКЛЮЧЕН ПО УМОЛЧАНИЮ** во всех точках входа:
 - GUI (`eframe/egui`): `ChatOptions::dynamic_interaction_enabled = false`;
-- Нативный TUI (`kaic-studio tui`): `TuiConfig::dynamic_interaction = false`. Команды `/dinamic on` и `/dinamic off` сохраняют выбор пользователя.
-- CLI (`kaic-studio agent run`): `AgentLimits::default().dynamic_interaction_enabled = false` (включение только явным флагом `--dynamic-interaction`).
+- Нативный TUI (`kaic`): `TuiConfig::dynamic_interaction = false`. Команды `/dinamic on` и `/dinamic off` сохраняют выбор пользователя.
+- CLI (`kaic run`): `AgentLimits::default().dynamic_interaction_enabled = false` (включение только явным флагом `--dynamic-interaction`).
 
 Пока режим выключен:
 - `SeatManager::apply_live_edit` отклоняет операции редактирования;
 - виртуальные указатели и клавиатуры агентов (`VirtualPointer`, `VirtualKeyboard`) находятся в неактивном состоянии (`enabled: false`);
 - ни одно фоновое действие не выполняет скрытого управления вводом.
 
-## 2. Текущая нативная подсистема (`Studio/src/agent/workspace_live.rs`, `asm_accel.rs`, `ui/live_canvas.rs`)
+## 2. Текущая нативная подсистема (`Harness/src/agent/workspace_live.rs`, `asm_accel.rs`)
 
 - **Места агентов (`MAX_AGENT_SEATS = 4`)**: `SeatManager` выделяет до четырёх изолированных мест (`agent-1..agent-4`) с непересекающимися `owned_paths`, визуальными координатами (`VirtualPointer`) и буферами ввода (`VirtualKeyboard`).
 - **Аппаратный арбитраж (`AtomicSeatGate`)**:
