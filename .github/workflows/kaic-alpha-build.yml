@@ -1,0 +1,40 @@
+name: Package KAIC Harness alpha
+on:
+  push:
+    branches: [release/kaic-alpha-build]
+permissions:
+  contents: read
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      BASE: 38d8ac72874e4be96d4ae0a5f390039b664acf01
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 38d8ac72874e4be96d4ae0a5f390039b664acf01
+          persist-credentials: false
+      - name: Build pinned source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE"
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+      - name: Package Linux binary
+        shell: bash
+        run: |
+          name=kaic-harness-v0.1.0-alpha.1-linux-x86_64
+          mkdir -p "stage/$name" dist
+          install -m755 Harness/target/release/kaic "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$BASE" > "stage/$name/SOURCE_COMMIT"
+          "stage/$name/kaic" --version
+          ldd "stage/$name/kaic"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kaic-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
