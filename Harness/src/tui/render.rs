@@ -7,24 +7,31 @@
 //!   в 2K-разрешении (`2048×690`) с настраиваемым каскадом протоколов (`LogoMode`).
 
 use super::{
-    ActiveMenu, CONFIG_ITEMS_COUNT, DensityMode, ModelCategory, ProviderOption, SLASH_COMMANDS,
-    TranscriptItem, TuiState, filtered_model_indices, filtered_providers, filtered_session_indices,
-    format_relative_time_ru,
+    ActiveMenu, ConfigItemKind, DensityMode, ModelCategory, ProviderOption, SLASH_COMMANDS,
+    SkillCategory, TranscriptItem, TuiState, filtered_model_indices, filtered_providers,
+    filtered_session_indices, filtered_skill_indices, format_relative_time_ru,
     logo::{LogoMode, LogoProtocol, render_official_logo, render_wordmark_inline},
-    matching_slash_commands, normalize_session_title, session_model_label, short_uuid,
+    matching_slash_commands, normalize_session_title, photo_marker, session_model_label,
+    short_uuid,
     term::{
         ColorMode, Rgb, StyleRole, TuiTheme, display_width, pad_right_cols, sanitize_terminal_text,
         style_rgb, style_themed, theme_swatch_bar, theme_tokens, truncate_cols, wrap_text,
     },
 };
-use crate::agent::{AgentPolicy, ExecPolicy, ProviderKind};
+use crate::{
+    agent::{
+        AgentPolicy, ExecPolicy, ProviderKind, QuotaSaverMode, SkillEntry, SwarmWorkerStatus,
+        VerificationStatus, format_elapsed_duration,
+    },
+    locale::text as tr,
+};
 
 const SPINNER_UNICODE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_ASCII: &[&str] = &["|", "/", "-", "\\"];
 
 /// Безопасная рабочая ширина строки (`cols - 1`), исключающая авто-перенос (`xenl`) на границе PTY.
 fn safe_line_width(cols: u16) -> usize {
-    (cols as usize).saturating_sub(1).max(20)
+    (cols as usize).saturating_sub(1)
 }
 
 fn is_local_locality(state: &TuiState) -> bool {
@@ -40,20 +47,22 @@ fn is_local_locality(state: &TuiState) -> bool {
 
 fn human_policy_ru(policy: AgentPolicy) -> &'static str {
     match policy {
-        AgentPolicy::ReadOnly => "только чтение файлов",
-        AgentPolicy::ApprovalRequired => "запись файлов с подтверждением",
-        AgentPolicy::WorkspaceWrite => "запись в рабочую область",
-        AgentPolicy::FullAccess => "без ограничений (full-access)",
+        AgentPolicy::ReadOnly => tr("read-only files", "только чтение файлов"),
+        AgentPolicy::ApprovalRequired => {
+            tr("approve file writes", "запись файлов с подтверждением")
+        }
+        AgentPolicy::WorkspaceWrite => tr("workspace writes", "запись в рабочую область"),
+        AgentPolicy::FullAccess => tr("full access", "без ограничений (full-access)"),
     }
 }
 
 fn human_exec_ru(exec: ExecPolicy) -> &'static str {
     match exec {
-        ExecPolicy::Disabled => "запуск кода отключён",
-        ExecPolicy::SafeInspectOnly => "безопасные проверки",
-        ExecPolicy::ConfirmUserCode => "код с подтверждением",
-        ExecPolicy::AllowWorkspaceBuilds => "сборки рабочей области",
-        ExecPolicy::Unrestricted => "без ограничений (любые команды)",
+        ExecPolicy::Disabled => tr("execution disabled", "запуск кода отключён"),
+        ExecPolicy::SafeInspectOnly => tr("safe checks", "безопасные проверки"),
+        ExecPolicy::ConfirmUserCode => tr("confirmed execution", "код с подтверждением"),
+        ExecPolicy::AllowWorkspaceBuilds => tr("workspace builds", "сборки рабочей области"),
+        ExecPolicy::Unrestricted => tr("unrestricted execution", "без ограничений (любые команды)"),
     }
 }
 
@@ -126,13 +135,15 @@ fn card_top(title: &str, right_meta: &str, w: usize, color: ColorMode, theme: Tu
     } else {
         "▎ ".to_string()
     };
+    let title = truncate_cols(title, inner.saturating_sub(4 + display_width(&accent_txt)));
     let left_vis = format!(" {accent_txt}{title} ");
-    let right_txt = if right_meta.is_empty() {
+    let lw = display_width(&left_vis);
+    let meta_budget = inner.saturating_sub(lw + 4);
+    let right_txt = if right_meta.is_empty() || meta_budget == 0 {
         String::new()
     } else {
-        format!(" {right_meta} ")
+        format!(" {} ", truncate_cols(right_meta, meta_budget))
     };
-    let lw = display_width(&left_vis);
     let rw = display_width(&right_txt);
     let fill = inner.saturating_sub(lw + rw + 2);
     let mid_dash = "─".repeat(fill);
@@ -171,14 +182,15 @@ fn card_sep_labeled(
     let left_txt = if title.is_empty() {
         String::new()
     } else {
-        format!(" {title} ")
-    };
-    let right_txt = if right_meta.is_empty() {
-        String::new()
-    } else {
-        format!(" {right_meta} ")
+        format!(" {} ", truncate_cols(title, inner.saturating_sub(4)))
     };
     let lw = display_width(&left_txt);
+    let meta_budget = inner.saturating_sub(lw + 4);
+    let right_txt = if right_meta.is_empty() || meta_budget == 0 {
+        String::new()
+    } else {
+        format!(" {} ", truncate_cols(right_meta, meta_budget))
+    };
     let rw = display_width(&right_txt);
     if lw == 0 && rw == 0 {
         return card_sep(w, color, theme);
@@ -287,20 +299,20 @@ fn context_progress_bar(pct: u8) -> String {
 
 fn short_policy_tag_ru(policy: AgentPolicy) -> &'static str {
     match policy {
-        AgentPolicy::ReadOnly => "чтение",
-        AgentPolicy::ApprovalRequired => "с подтвержд.",
-        AgentPolicy::WorkspaceWrite => "запись",
-        AgentPolicy::FullAccess => "без огран.",
+        AgentPolicy::ReadOnly => tr("read", "чтение"),
+        AgentPolicy::ApprovalRequired => tr("approval", "с подтвержд."),
+        AgentPolicy::WorkspaceWrite => tr("write", "запись"),
+        AgentPolicy::FullAccess => tr("full", "без огран."),
     }
 }
 
 fn short_exec_tag_ru(exec: ExecPolicy) -> &'static str {
     match exec {
-        ExecPolicy::Disabled => "код выкл.",
-        ExecPolicy::SafeInspectOnly => "проверки",
-        ExecPolicy::ConfirmUserCode => "код: запрос",
-        ExecPolicy::AllowWorkspaceBuilds => "сборки",
-        ExecPolicy::Unrestricted => "без огран.",
+        ExecPolicy::Disabled => tr("exec off", "код выкл."),
+        ExecPolicy::SafeInspectOnly => tr("checks", "проверки"),
+        ExecPolicy::ConfirmUserCode => tr("ask to run", "код: запрос"),
+        ExecPolicy::AllowWorkspaceBuilds => tr("builds", "сборки"),
+        ExecPolicy::Unrestricted => tr("full", "без огран."),
     }
 }
 
@@ -335,48 +347,39 @@ pub fn render_welcome_banner(
         );
         (
             "◆",
-            if is_cli { "CLI BACKEND" } else { "CLOUD API" },
+            if is_cli { "SUBSCRIPTION" } else { "DIRECT API" },
             StyleRole::CloudBadge,
             StyleRole::ModelCloud,
             if is_cli {
-                format!("Модель · {active_model} · CLI Backend (KAIC Harness)")
+                format!(
+                    "{} · {active_model} · {}",
+                    tr("Model", "Модель"),
+                    tr("Subscription", "Подписка")
+                )
             } else {
-                format!("Модель · {active_model} · Облачный API (KAIC Harness)")
+                format!("{} · {active_model} · Direct API", tr("Model", "Модель"))
             },
         )
     };
 
     let mut out = Vec::new();
 
-    // Режим скрытого логотипа (`/logo off`)
-    let Some(proto) = protocol else {
-        let head = if color == ColorMode::Plain {
-            truncate_cols(&format!(" KAIC · {} · {}", active_model, theme.id()), w)
-        } else {
-            format!(
-                " {} {} {} {}",
-                style_themed(StyleRole::Brand, color, theme, "▎"),
-                render_wordmark_inline(color, theme),
-                style_themed(
-                    loc_role,
-                    color,
-                    theme,
-                    &truncate_cols(&format!("{loc_dot} {active_model}"), w.saturating_sub(28)),
-                ),
-                style_themed(
-                    StyleRole::Keycap,
-                    color,
-                    theme,
-                    &format!(" {} ", theme.id()),
-                ),
-            )
-        };
-        out.push(head);
+    if protocol.is_none() || w < 32 {
+        let title = " KAIC";
+        let info = truncate_cols(
+            &format!(" · {active_model} · {}", theme.id()),
+            w.saturating_sub(display_width(title)),
+        );
+        out.push(format!(
+            "{}{}",
+            style_themed(StyleRole::BrandText, color, theme, title),
+            style_themed(loc_role, color, theme, &info),
+        ));
         let rule = "─".repeat(w);
         out.push(style_themed(StyleRole::Border, color, theme, &rule));
         return out;
-    };
-
+    }
+    let proto = protocol.expect("visible logo");
     let logo = render_official_logo(color, theme, proto, w);
 
     // Верхняя рейка карточки в стиле `Desige/kaic-architecture.svg` (НЕ содержит слова `KAIC` во избежание дублирования!)
@@ -452,7 +455,10 @@ pub fn render_welcome_banner(
             let theme_chip_w =
                 display_width(&theme_chip_txt) + if color == ColorMode::Plain { 2 } else { 0 };
             if logo.includes_wordmark {
-                let header_line = "KAIC Harness · Локальные · API · CLI Backend";
+                let header_line = tr(
+                    "KAIC Harness · Local · Direct API · Subscriptions",
+                    "KAIC Harness · Локальные · Direct API · Подписки",
+                );
                 let tag = truncate_cols(header_line, text_budget.saturating_sub(theme_chip_w + 2));
                 l.push_styled(StyleRole::Ink, color, theme, &tag);
             } else {
@@ -460,7 +466,7 @@ pub fn render_welcome_banner(
                 l.push(&wm, 4);
                 let budget = text_budget.saturating_sub(4 + theme_chip_w + 2);
                 let sub = if budget >= 28 {
-                    " · Нативная агентная среда"
+                    tr(" · Native agent harness", " · Нативная агентная среда")
                 } else if budget >= 14 {
                     " · Rust + ASM"
                 } else {
@@ -488,7 +494,7 @@ pub fn render_welcome_banner(
             let mut l = StyledLine::new();
             let model_text = if text_budget < 54 {
                 if local_mode {
-                    format!(" Локально · {active_model}")
+                    format!(" {} · {active_model}", tr("Local", "Локально"))
                 } else {
                     format!(
                         " Внешний · {} · {active_model}",
@@ -513,9 +519,17 @@ pub fn render_welcome_banner(
         let row2 = {
             let mut l = StyledLine::new();
             l.push_styled(StyleRole::BrandText, color, theme, "⌂ ");
-            let rest = truncate_cols(&format!("Каталог: {ws_str}"), text_budget.saturating_sub(2));
-            if let Some(after) = rest.strip_prefix("Каталог: ") {
-                l.push_styled(StyleRole::Muted, color, theme, "Каталог: ");
+            let rest = truncate_cols(
+                &format!("{}{ws_str}", tr("Workspace: ", "Каталог: ")),
+                text_budget.saturating_sub(2),
+            );
+            if let Some(after) = rest.strip_prefix(tr("Workspace: ", "Каталог: ")) {
+                l.push_styled(
+                    StyleRole::Muted,
+                    color,
+                    theme,
+                    tr("Workspace: ", "Каталог: "),
+                );
                 l.push_styled(StyleRole::Ink, color, theme, after);
             } else {
                 l.push_styled(StyleRole::Muted, color, theme, &rest);
@@ -528,16 +542,35 @@ pub fn render_welcome_banner(
             let mut l = StyledLine::new();
             let pol_full = human_policy_ru(state.policy);
             let exec_full = human_exec_ru(state.exec_policy);
-            // "⛨ " (2) + "Файлы: " (7) + pol + "  ·  " (5) + "⚙ " (2) + "Код: " (5) + exec = 21 + pol + exec
-            let full_w = 21 + display_width(pol_full) + display_width(exec_full);
+            let mode_extra = if state.execution_mode.is_persistent() {
+                format!("  ·  {}", state.execution_mode.short_badge())
+            } else {
+                String::new()
+            };
+            let effort_extra = state
+                .active_native_effort()
+                .map(|e| format!("  ·  effort:{e}"))
+                .unwrap_or_default();
+            // "⛨ " (2) + tr("Files: ", "Файлы: ") (7) + pol + "  ·  " (5) + "⚙ " (2) + tr("Exec: ", "Код: ") (5) + exec = 21 + pol + exec
+            let full_w = 21
+                + display_width(pol_full)
+                + display_width(exec_full)
+                + display_width(&mode_extra)
+                + display_width(&effort_extra);
             if text_budget >= full_w {
                 l.push_styled(StyleRole::BrandText, color, theme, "⛨ ");
-                l.push_styled(StyleRole::Muted, color, theme, "Файлы: ");
+                l.push_styled(StyleRole::Muted, color, theme, tr("Files: ", "Файлы: "));
                 l.push_styled(StyleRole::Ink, color, theme, pol_full);
                 l.push_styled(StyleRole::Muted, color, theme, "  ·  ");
                 l.push_styled(StyleRole::Warn, color, theme, "⚙ ");
-                l.push_styled(StyleRole::Muted, color, theme, "Код: ");
+                l.push_styled(StyleRole::Muted, color, theme, tr("Exec: ", "Код: "));
                 l.push_styled(StyleRole::Ink, color, theme, exec_full);
+                if !mode_extra.is_empty() {
+                    l.push_styled(StyleRole::BrandText, color, theme, &mode_extra);
+                }
+                if !effort_extra.is_empty() {
+                    l.push_styled(StyleRole::Muted, color, theme, &effort_extra);
+                }
             } else if text_budget >= 42 {
                 let p_short = short_policy_tag_ru(state.policy);
                 let e_short = short_exec_tag_ru(state.exec_policy);
@@ -546,10 +579,15 @@ pub fn render_welcome_banner(
                     StyleRole::Muted,
                     color,
                     theme,
-                    &format!("Файлы: {p_short}  ·  "),
+                    &format!("{}{p_short}  ·  ", tr("Files: ", "Файлы: ")),
                 );
                 l.push_styled(StyleRole::Warn, color, theme, "⚙ ");
-                l.push_styled(StyleRole::Muted, color, theme, &format!("Код: {e_short}"));
+                l.push_styled(
+                    StyleRole::Muted,
+                    color,
+                    theme,
+                    &format!("{}{e_short}", tr("Exec: ", "Код: ")),
+                );
             } else {
                 let compact = truncate_cols(
                     &format!(
@@ -568,11 +606,12 @@ pub fn render_welcome_banner(
         let row4 = {
             let mut l = StyledLine::new();
             let chips = [
-                (" / ", " команды", true),
-                (" Ctrl+P ", " модели", false),
-                (" Ctrl+R ", " сессии", false),
-                (" Ctrl+G ", " темы", false),
-                (" Ctrl+S ", " настройки", false),
+                (" / ", tr(" commands", " команды"), true),
+                (" Ctrl+P ", tr(" models", " модели"), false),
+                (" Ctrl+K ", tr(" skills", " скиллы"), false),
+                (" Ctrl+R ", tr(" sessions", " сессии"), false),
+                (" Ctrl+G ", tr(" themes", " темы"), false),
+                (" Ctrl+S ", tr(" settings", " настройки"), false),
             ];
             for (idx, (key, lbl, primary)) in chips.iter().enumerate() {
                 let gap = if idx == 0 { 0 } else { 2 };
@@ -601,7 +640,13 @@ pub fn render_welcome_banner(
                 l.push_styled(StyleRole::Muted, color, theme, lbl);
             }
             if l.vis_w == 0 {
-                let fb = truncate_cols("Введите задачу или / для команд", right_w);
+                let fb = truncate_cols(
+                    tr(
+                        "Enter a task or / for commands",
+                        "Введите задачу или / для команд",
+                    ),
+                    right_w,
+                );
                 l.push_styled(StyleRole::Muted, color, theme, &fb);
             }
             l
@@ -636,7 +681,13 @@ pub fn render_welcome_banner(
         out.push(welcome_top);
         let badge = logo.lines.first().map(String::as_str).unwrap_or("[▸▸▸]");
         let head_row = if color == ColorMode::Plain {
-            let txt = truncate_cols(&format!(" {badge} KAIC · Нативная агентная среда"), inner_w);
+            let txt = truncate_cols(
+                &format!(
+                    " {badge} KAIC{}",
+                    tr(" · Native agent harness", " · Нативная агентная среда")
+                ),
+                inner_w,
+            );
             let tw = display_width(&txt);
             card_row_padded(&txt, tw, inner_w, color, theme)
         } else {
@@ -646,7 +697,7 @@ pub fn render_welcome_banner(
             l.vis_w = badge_w;
             l.push(&render_wordmark_inline(color, theme), 4);
             let sub = truncate_cols(
-                " · Нативная агентная среда",
+                tr(" · Native agent harness", " · Нативная агентная среда"),
                 inner_w.saturating_sub(l.vis_w),
             );
             l.push_styled(StyleRole::Muted, color, theme, &sub);
@@ -665,7 +716,10 @@ pub fn render_welcome_banner(
         ));
 
         let ws_str = shorten_workspace_path(&state.workspace, inner_w.saturating_sub(11));
-        let ws_txt = truncate_cols(&format!(" Каталог: {ws_str}"), inner_w);
+        let ws_txt = truncate_cols(
+            &format!(" {}{ws_str}", tr("Workspace: ", "Каталог: ")),
+            inner_w,
+        );
         let ws_w = display_width(&ws_txt);
         out.push(card_row_padded(
             &style_themed(StyleRole::Muted, color, theme, &ws_txt),
@@ -726,15 +780,62 @@ pub fn render_active_turn(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
     )
 }
 
+/// Keep the header, selected row and footer when a menu exceeds the viewport.
+fn fit_menu(
+    lines: Vec<String>,
+    rows: usize,
+    header: usize,
+    selected: Option<usize>,
+) -> Vec<String> {
+    if lines.len() <= rows {
+        return lines;
+    }
+    let footer = lines.len() - 1;
+    let header_keep = header.min(rows.saturating_sub(2));
+    let available = rows.saturating_sub(header_keep + 1).max(1);
+    let focus = selected.unwrap_or(header).min(footer.saturating_sub(1));
+    let start = focus.saturating_sub(available / 2).clamp(
+        header.min(footer),
+        footer.saturating_sub(available).max(header),
+    );
+    lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            (idx < header_keep || (start..start + available).contains(&idx) || idx == footer)
+                .then_some(row)
+        })
+        .collect()
+}
+
 /// Рендерит нижнюю интерактивную панель непосредственно под контентом диалога:
 /// плавный спиннер активности, карточку подтверждения инструмента, многострочный композер и интерактивные карточки меню.
-pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<String> {
+pub fn render_live_chrome(state: &TuiState, cols: u16, rows: u16, color: ColorMode) -> Vec<String> {
+    let width = safe_line_width(cols);
+    live_chrome_rows(state, cols, rows, color)
+        .into_iter()
+        .map(|line| {
+            let plain = sanitize_terminal_text(&line);
+            if display_width(&plain) > width {
+                truncate_cols(&plain, width)
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+fn live_chrome_rows(state: &TuiState, cols: u16, rows: u16, color: ColorMode) -> Vec<String> {
+    let max_rows = (rows as usize).saturating_sub(1).max(5);
     let w = safe_line_width(cols);
     let theme = state.theme;
     let mut lines = Vec::new();
 
     // Плавная анимация активности при работе агента
-    if state.busy {
+    let has_menu = !matches!(state.active_menu, ActiveMenu::None);
+    if state.busy
+        && (max_rows >= 14 || max_rows >= 7 && !has_menu && state.pending_approval.is_none())
+    {
         let frames = if color == ColorMode::Plain {
             SPINNER_ASCII
         } else {
@@ -742,14 +843,35 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
         };
         let spinner = frames[state.anim_tick % frames.len()];
         let raw_status = if state.status_line.trim().is_empty() {
-            "Выполняется…"
+            tr("Working…", "Выполняется…")
         } else {
             state.status_line.trim()
         };
-        let clean_status = sanitize_terminal_text(raw_status);
-        let elapsed = state.elapsed_run_secs();
-        let meta = format!(" · {elapsed:.1} с · Esc остановить");
-        let status_budget = w.saturating_sub(display_width(&meta) + 5).max(10);
+        let clean_status = sanitize_terminal_text(raw_status).replace('\n', " ");
+        let elapsed_str = format_elapsed_duration(state.elapsed_run_secs() as u64);
+        let eff_tag = state
+            .active_native_effort()
+            .map(|e| format!(" · {e}"))
+            .unwrap_or_default();
+        let mode_tag = if state.execution_mode.is_persistent() {
+            " · PERSISTENT"
+        } else {
+            ""
+        };
+        let has_eff_ctl = state.active_effort_caps().is_configurable();
+        let hints = if w >= 108 && has_eff_ctl {
+            "Ctrl+E effort · Ctrl+X пауза · Esc стоп"
+        } else if w >= 86 {
+            "Ctrl+X пауза · Esc стоп"
+        } else {
+            tr("Esc cancel", "Esc остановить")
+        };
+        let meta = if w >= 48 {
+            format!("{mode_tag}{eff_tag} · {elapsed_str} · {hints}")
+        } else {
+            format!(" · {elapsed_str}")
+        };
+        let status_budget = w.saturating_sub(display_width(&meta) + 3);
         let clipped_status = truncate_cols(&clean_status, status_budget);
         if color == ColorMode::Plain {
             lines.push(truncate_cols(
@@ -770,7 +892,11 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
     if let Some(req) = &state.pending_approval {
         let digest_short: String = req.action_digest.chars().take(12).collect();
         lines.push(card_top(
-            &format!("▲ Подтверждение · {}", sanitize_terminal_text(&req.tool)),
+            &format!(
+                "▲ {} · {}",
+                tr("Approval", "Подтверждение"),
+                sanitize_terminal_text(&req.tool)
+            ),
             &format!("sha256:{digest_short}"),
             w,
             color,
@@ -778,7 +904,11 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
         ));
         let inner_w = w.saturating_sub(2);
         let iso_row = pad_right_cols(
-            &format!("  Изоляция: {}", req.isolation.label_ru()),
+            &format!(
+                "  {}: {}",
+                tr("Isolation", "Изоляция"),
+                req.isolation.label_ru()
+            ),
             inner_w,
         );
         lines.push(card_wrap_row(
@@ -791,7 +921,7 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             inner_w.saturating_sub(4),
         )
         .into_iter()
-        .take(3)
+        .take(max_rows.saturating_sub(lines.len() + 2).min(3))
         {
             let row = pad_right_cols(&format!("  {wl}"), inner_w);
             lines.push(card_wrap_row(
@@ -801,15 +931,37 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             ));
         }
         if color == ColorMode::Plain || w < 54 {
-            let act = pad_right_cols(
-                "  [y] Разрешить   [n] Отклонить   [Esc] Остановить",
-                inner_w,
-            );
+            let hint = if inner_w >= 48 {
+                tr(
+                    "  [y] Allow   [n] Deny   [Esc] Cancel",
+                    "  [y] Разрешить   [n] Отклонить   [Esc] Остановить",
+                )
+            } else if inner_w >= 30 {
+                tr(" [y] Yes [n] No [Esc] Stop", " [y] Да [n] Нет [Esc] Стоп")
+            } else {
+                " y / n / Esc"
+            };
+            let act = pad_right_cols(hint, inner_w);
             lines.push(card_wrap_row(&act, color, theme));
         } else {
-            let btn_ok = style_themed(StyleRole::BrandBadge, color, theme, " y · Разрешить ");
-            let btn_no = style_themed(StyleRole::Keycap, color, theme, " n · Отклонить ");
-            let btn_esc = style_themed(StyleRole::Keycap, color, theme, " Esc · Отмена ");
+            let btn_ok = style_themed(
+                StyleRole::BrandBadge,
+                color,
+                theme,
+                tr(" y · Allow     ", " y · Разрешить "),
+            );
+            let btn_no = style_themed(
+                StyleRole::Keycap,
+                color,
+                theme,
+                tr(" n · Deny      ", " n · Отклонить "),
+            );
+            let btn_esc = style_themed(
+                StyleRole::Keycap,
+                color,
+                theme,
+                tr(" Esc · Cancel ", " Esc · Отмена "),
+            );
             let used = 2 + 15 + 2 + 15 + 2 + 14;
             let tail_pad = " ".repeat(inner_w.saturating_sub(used));
             lines.push(card_wrap_row(
@@ -819,7 +971,10 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             ));
         }
         lines.push(card_bottom(
-            "Пустой Enter не подтверждает действие",
+            tr(
+                "Press y or n to decide",
+                "Пустой Enter не подтверждает действие",
+            ),
             w,
             color,
             theme,
@@ -827,15 +982,16 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
         return lines;
     }
 
-    // Если открыто модальное меню (Модели / Темы / Настройки) — рисуем чистую скруглённую карточку
-    match &state.active_menu {
+    let menu_start = lines.len();
+    let menu = match &state.active_menu {
         ActiveMenu::ModelPicker {
             category,
             filter,
             cursor,
             items,
             ollama_live_count,
-        } => {
+        } => Some((
+            4,
             render_model_picker_menu(
                 *category,
                 filter,
@@ -846,34 +1002,33 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
                 w,
                 color,
                 &mut lines,
-            );
-            return lines;
-        }
+            ),
+        )),
         ActiveMenu::ProviderPicker {
             filter,
             cursor,
             items,
-        } => {
-            render_provider_picker_menu(items, filter, *cursor, w, color, theme, &mut lines);
-            return lines;
-        }
+        } => Some((
+            2,
+            render_provider_picker_menu(items, filter, *cursor, w, color, theme, &mut lines),
+        )),
         ActiveMenu::ThemePicker {
             cursor,
             original_theme,
-        } => {
-            render_theme_picker_menu(*cursor, *original_theme, state, w, color, &mut lines);
-            return lines;
-        }
+        } => Some((
+            1,
+            render_theme_picker_menu(*cursor, *original_theme, state, w, color, &mut lines),
+        )),
         ActiveMenu::ConfigMenu { cursor } => {
-            render_config_menu(*cursor, state, w, color, &mut lines);
-            return lines;
+            Some((1, render_config_menu(*cursor, state, w, color, &mut lines)))
         }
         ActiveMenu::SessionPicker {
             filter,
             cursor,
             rename_buf,
             confirm_delete,
-        } => {
+        } => Some((
+            3,
             render_session_picker_menu(
                 filter,
                 *cursor,
@@ -883,10 +1038,39 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
                 w,
                 color,
                 &mut lines,
-            );
-            return lines;
-        }
-        ActiveMenu::None => {}
+            ),
+        )),
+        ActiveMenu::SkillPicker {
+            category,
+            filter,
+            cursor,
+            items,
+        } => Some((
+            4,
+            render_skill_picker_menu(
+                *category, filter, *cursor, items, state, w, color, &mut lines,
+            ),
+        )),
+        ActiveMenu::None => None,
+    };
+    if let Some((header, selected)) = menu {
+        return fit_menu(lines, max_rows, menu_start + header, selected);
+    }
+
+    // Живая доска Swarm 3.0 над композером во время работы роя
+    if state.busy
+        && max_rows >= 14
+        && let Some(snap) = &state.last_swarm_snapshot
+        && !snap.workers.is_empty()
+    {
+        render_swarm_live_board(
+            snap,
+            state,
+            w,
+            max_rows.saturating_sub(lines.len() + 6),
+            color,
+            &mut lines,
+        );
     }
 
     // Округлённая HUD-консоль ввода с индикатором модели, контекста и политики
@@ -896,7 +1080,10 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
     let text_w = box_inner_w.saturating_sub(3).max(10);
     if state.input.is_empty() {
         let placeholder = truncate_cols(
-            "Введите задачу или / для меню команд…",
+            tr(
+                "Enter a task or question · / commands",
+                "Введите задачу или вопрос · / команды",
+            ),
             text_w.saturating_sub(1),
         );
         let ph_w = display_width(&placeholder);
@@ -923,7 +1110,19 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             ));
         }
     } else {
-        let with_cursor = insert_visual_cursor(&state.input, state.cursor);
+        let mut visible = state.input.clone();
+        let mut cursor = state.cursor;
+        let mut markers = Vec::new();
+        for (index, photo) in state.pending_photos.iter().enumerate().rev() {
+            let label = photo_marker(index).trim_end().replace(' ', "\u{a0}");
+            let label_end = photo.range.end - 1;
+            visible.replace_range(photo.range.start..label_end, &label);
+            if label_end <= state.cursor {
+                cursor += label.len() - (label_end - photo.range.start);
+            }
+            markers.push(label);
+        }
+        let with_cursor = insert_visual_cursor(&visible, cursor);
         let mut wrapped_composer: Vec<(bool, String)> = Vec::new();
         for (line_idx, logical) in with_cursor.split('\n').enumerate() {
             let sub = wrap_text(logical, text_w);
@@ -931,9 +1130,15 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
                 wrapped_composer.push((line_idx == 0 && sub_idx == 0, part));
             }
         }
-        let max_comp = 6usize;
-        let skip_n = wrapped_composer.len().saturating_sub(max_comp);
-        for (is_first, part) in wrapped_composer.into_iter().skip(skip_n) {
+        let max_comp = max_rows.saturating_sub(lines.len() + 1).clamp(1, 6);
+        let cursor_row = wrapped_composer
+            .iter()
+            .position(|(_, row)| row.contains('▏'))
+            .unwrap_or(0);
+        let start = cursor_row
+            .saturating_sub(max_comp - 1)
+            .min(wrapped_composer.len().saturating_sub(max_comp));
+        for (is_first, part) in wrapped_composer.into_iter().skip(start).take(max_comp) {
             let pfx = if is_first { " ❯ " } else { " · " };
             let pfx_role = if is_first {
                 StyleRole::Brand
@@ -944,7 +1149,7 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             let cw = 3 + display_width(&clipped);
             if color == ColorMode::Plain {
                 lines.push(card_row_padded(
-                    &format!("{pfx}{clipped}"),
+                    &format!("{pfx}{}", clipped.replace('\u{a0}', " ")),
                     cw,
                     box_inner_w,
                     color,
@@ -953,7 +1158,22 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
             } else {
                 let mut l = StyledLine::new();
                 l.push_styled(pfx_role, color, theme, pfx);
-                l.push_styled(StyleRole::Ink, color, theme, &clipped);
+                let mut tail = clipped.as_str();
+                while let Some((pos, marker)) = markers
+                    .iter()
+                    .filter_map(|marker| tail.find(marker).map(|pos| (pos, marker)))
+                    .min_by_key(|(pos, _)| *pos)
+                {
+                    l.push_styled(StyleRole::Ink, color, theme, &tail[..pos]);
+                    l.push_styled(
+                        StyleRole::BrandText,
+                        color,
+                        theme,
+                        &marker.replace('\u{a0}', " "),
+                    );
+                    tail = &tail[pos + marker.len()..];
+                }
+                l.push_styled(StyleRole::Ink, color, theme, &tail.replace('\u{a0}', " "));
                 lines.push(card_row_padded(
                     &l.styled,
                     l.vis_w,
@@ -966,7 +1186,9 @@ pub fn render_live_chrome(state: &TuiState, cols: u16, color: ColorMode) -> Vec<
     }
 
     if state.is_slash_menu_open() {
-        render_slash_menu(state, w, color, &mut lines);
+        let header = lines.len() + 1;
+        let selected = render_slash_menu(state, w, color, &mut lines);
+        return fit_menu(lines, max_rows, header, selected);
     } else {
         let hint = render_subtle_hint_text(state);
         lines.push(card_bottom(&hint, w, color, theme));
@@ -988,21 +1210,33 @@ fn render_hud_composer_top(state: &TuiState, w: usize, color: ColorMode) -> Stri
     let active_display = state.active_model_display();
     let active_model = active_display.as_str();
 
+    if w < 44 {
+        let meta = match state
+            .context_metrics
+            .filter(|metrics| metrics.used_tokens > 0)
+        {
+            Some(metrics) => format!("{}% · {active_model}", metrics.utilization_pct),
+            None => active_model.to_string(),
+        };
+        return card_top(tr("Prompt", "Запрос"), &meta, w, color, theme);
+    }
+
     let ctx_part = state
         .context_metrics
         .filter(|m| m.used_tokens > 0)
         .map(|m| {
             format!(
-                "{} Контекст: {}%",
+                "{} {}: {}%",
                 context_progress_bar(m.utilization_pct),
+                tr("Context", "Контекст"),
                 m.utilization_pct
             )
         });
 
     let left_plain = if color == ColorMode::Plain {
-        " Запрос ".to_string()
+        tr(" Prompt ", " Запрос ").to_string()
     } else {
-        " ▎ Запрос ".to_string()
+        tr(" ▎ Prompt ", " ▎ Запрос ").to_string()
     };
     let lw = display_width(&left_plain);
 
@@ -1022,6 +1256,16 @@ fn render_hud_composer_top(state: &TuiState, w: usize, color: ColorMode) -> Stri
     };
     right.push_styled(indicator_role, color, theme, &format!("{dot} "));
     right.push_styled(dot_role, color, theme, &model_short);
+    if let Some(eff) = state.active_native_effort()
+        && right.vis_w + 3 + display_width(&eff) + 1 <= max_right
+    {
+        right.push_styled(StyleRole::Muted, color, theme, " · ");
+        right.push_styled(StyleRole::BrandText, color, theme, &eff);
+    }
+    if state.execution_mode.is_persistent() && right.vis_w + 14 <= max_right {
+        right.push_styled(StyleRole::Muted, color, theme, " · ");
+        right.push_styled(StyleRole::BrandText, color, theme, "PERSISTENT");
+    }
     if state.provider == ProviderKind::LocalLlama {
         let dev_badge = state
             .active_compute_badge
@@ -1056,8 +1300,63 @@ fn render_hud_composer_top(state: &TuiState, w: usize, color: ColorMode) -> Stri
     if w >= 88 && right.vis_w + 3 + display_width(pol_tag) + 1 <= max_right {
         right.push_styled(StyleRole::Muted, color, theme, &format!(" · {pol_tag}"));
     }
-    if state.dynamic_interaction_enabled && w >= 88 && right.vis_w + 6 + 1 <= max_right {
-        right.push_styled(StyleRole::BrandText, color, theme, " · dyn");
+    if state.dynamic_interaction_enabled && w >= 88 {
+        let dtag = if state.limits.dynamic_dry_run {
+            " · dyn·dry"
+        } else if state.limits.dynamic_guard == crate::agent::DynamicGuardMode::Strict {
+            " · dyn·guard"
+        } else {
+            " · dyn"
+        };
+        if right.vis_w + display_width(dtag) + 1 <= max_right {
+            right.push_styled(StyleRole::BrandText, color, theme, dtag);
+        }
+    }
+    if w >= 92 && state.prefs.quota_saver_mode != QuotaSaverMode::Off {
+        let qtag = format!("⚡{}", state.prefs.quota_saver_mode.badge());
+        if right.vis_w + 3 + display_width(&qtag) + 1 <= max_right {
+            right.push_styled(StyleRole::Muted, color, theme, " · ");
+            right.push_styled(StyleRole::BrandText, color, theme, &qtag);
+        }
+    }
+    let saved_tok = state.quota_ledger.session_total_saved_tokens();
+    if w >= 98 && saved_tok > 0 {
+        let saved_pill = if saved_tok >= 1000 {
+            format!("-{}к", saved_tok / 1000)
+        } else {
+            format!("-{saved_tok}")
+        };
+        if right.vis_w + 3 + display_width(&saved_pill) + 1 <= max_right {
+            right.push_styled(StyleRole::Muted, color, theme, " · ");
+            right.push_styled(StyleRole::Ok, color, theme, &saved_pill);
+        }
+    }
+    if w >= 96 && (!state.active_skills.is_empty() || state.prefs.auto_skills_enabled) {
+        let sk_pill = if !state.active_skills.is_empty() {
+            format!("✦{}", state.active_skills.len())
+        } else {
+            "✦auto".into()
+        };
+        if right.vis_w + 3 + display_width(&sk_pill) + 1 <= max_right {
+            right.push_styled(StyleRole::Muted, color, theme, " · ");
+            right.push_styled(StyleRole::Muted, color, theme, &sk_pill);
+        }
+    }
+    if w >= 92
+        && let Some(sw) = state.pending_swarm
+    {
+        let sw_pill = format!("◈swarm×{sw}");
+        if right.vis_w + 3 + display_width(&sw_pill) + 1 <= max_right {
+            right.push_styled(StyleRole::Muted, color, theme, " · ");
+            right.push_styled(StyleRole::BrandText, color, theme, &sw_pill);
+        }
+    }
+    if w >= 104 && state.last_verification == Some(VerificationStatus::VerifiedSuccess) {
+        let vp = "✓ver";
+        if right.vis_w + 3 + display_width(vp) + 1 <= max_right {
+            right.push_styled(StyleRole::Muted, color, theme, " · ");
+            right.push_styled(StyleRole::Ok, color, theme, vp);
+        }
     }
     if w >= 72 && right.vis_w + 3 + display_width(theme.id()) + 1 <= max_right {
         right.push_styled(
@@ -1079,7 +1378,7 @@ fn render_hud_composer_top(state: &TuiState, w: usize, color: ColorMode) -> Stri
         "{} {} {}{}{}{}",
         b("╭─"),
         style_themed(StyleRole::Brand, color, theme, "▎"),
-        style_themed(StyleRole::Ink, color, theme, "Запрос "),
+        style_themed(StyleRole::Ink, color, theme, tr("Prompt ", "Запрос ")),
         b(&mid_dash),
         right.styled,
         b("─╮"),
@@ -1097,7 +1396,8 @@ fn render_model_picker_menu(
     w: usize,
     color: ColorMode,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut selected_row = None;
     let theme = state.theme;
     let t = theme_tokens(theme);
     let inner_w = w.saturating_sub(2);
@@ -1112,11 +1412,21 @@ fn render_model_picker_menu(
     let total_rows = indices.len() + usize::from(!custom_candidate.is_empty() && !has_exact_match);
 
     let right_meta = if ollama_live_count > 0 {
-        format!("Ollama live: {ollama_live_count} · всего {}", indices.len())
+        format!(
+            "Ollama live: {ollama_live_count} · {} {}",
+            indices.len(),
+            tr("total", "всего")
+        )
     } else {
-        format!("авто-подключено · {} мод.", indices.len())
+        format!("{} {}", indices.len(), tr("models", "мод."))
     };
-    out.push(card_top("Выбор модели", &right_meta, w, color, theme));
+    out.push(card_top(
+        tr("Models", "Выбор модели"),
+        &right_meta,
+        w,
+        color,
+        theme,
+    ));
 
     // Строка вкладок категорий внутри карточки
     let mut tab_styled = String::from(" ");
@@ -1161,16 +1471,19 @@ fn render_model_picker_menu(
     // Строка живого поиска внутри карточки
     let search_inner = if filter.is_empty() {
         let ph = truncate_cols(
-            "начните ввод для поиска или своей модели…",
+            tr(
+                "Search or enter a model ID…",
+                "начните ввод для поиска или своей модели…",
+            ),
             inner_w.saturating_sub(10),
         );
         let pad = " ".repeat(inner_w.saturating_sub(9 + display_width(&ph)));
         if color == ColorMode::Plain {
-            format!("  Поиск: {ph}{pad}")
+            format!("{}{ph}{pad}", tr("  Find:  ", "  Поиск: "))
         } else {
             format!(
                 "{}{}{pad}",
-                style_themed(StyleRole::Muted, color, theme, "  Поиск: "),
+                style_themed(StyleRole::Muted, color, theme, tr("  Find:  ", "  Поиск: ")),
                 style_themed(StyleRole::Muted, color, theme, &ph),
             )
         }
@@ -1178,11 +1491,11 @@ fn render_model_picker_menu(
         let clean_f = truncate_cols(&sanitize_terminal_text(filter), inner_w.saturating_sub(11));
         let pad = " ".repeat(inner_w.saturating_sub(10 + display_width(&clean_f)));
         if color == ColorMode::Plain {
-            format!("  Поиск: {clean_f}▏{pad}")
+            format!("{}{clean_f}▏{pad}", tr("  Find:  ", "  Поиск: "))
         } else {
             format!(
                 "{}{}{}{pad}",
-                style_themed(StyleRole::Muted, color, theme, "  Поиск: "),
+                style_themed(StyleRole::Muted, color, theme, tr("  Find:  ", "  Поиск: ")),
                 style_themed(StyleRole::Ink, color, theme, &clean_f),
                 style_themed(StyleRole::Brand, color, theme, "▏"),
             )
@@ -1193,7 +1506,10 @@ fn render_model_picker_menu(
 
     if total_rows == 0 {
         let empty = pad_right_cols(
-            "  В этой вкладке пусто — переключите вкладку ←/→ или введите имя модели",
+            tr(
+                "No models here. Switch tabs with ←/→ or enter a model ID.",
+                "  В этой вкладке пусто — переключите вкладку ←/→ или введите имя модели",
+            ),
             inner_w,
         );
         out.push(card_wrap_row(
@@ -1201,8 +1517,13 @@ fn render_model_picker_menu(
             color,
             theme,
         ));
-        out.push(card_bottom("←→ вкладки · Esc закрыть", w, color, theme));
-        return;
+        out.push(card_bottom(
+            tr("←→ tabs · Esc close", "←→ вкладки · Esc закрыть"),
+            w,
+            color,
+            theme,
+        ));
+        return None;
     }
 
     let max_vis = 8usize;
@@ -1212,8 +1533,16 @@ fn render_model_picker_menu(
         .min(total_rows.saturating_sub(max_vis));
     let win_end = (win_start + max_vis).min(total_rows);
 
-    let model_col_w = if inner_w >= 86 { 26 } else { 20 };
-    let badge_col_w = if inner_w >= 86 { 18 } else { 15 };
+    let badge_col_w = if inner_w >= 86 {
+        18
+    } else if inner_w >= 52 {
+        15
+    } else {
+        0
+    };
+    let model_col_w = inner_w
+        .saturating_sub(11 + badge_col_w)
+        .min(if inner_w >= 86 { 26 } else { 20 });
     let mut last_group: Option<u8> = None;
 
     for pos in win_start..win_end {
@@ -1236,9 +1565,12 @@ fn render_model_picker_menu(
                 if last_group != Some(group) {
                     last_group = Some(group);
                     let hdr = match group {
-                        0 => "  ── ★ Избранное ──",
-                        1 => "  ── Локальные (на этом ПК) ──",
-                        _ => "  ── Другие · Подписки и API ──",
+                        0 => tr("  ── ★ Favorites ──", "  ── ★ Избранное ──"),
+                        1 => tr("  ── Local ──", "  ── Локальные (на этом ПК) ──"),
+                        _ => tr(
+                            "  ── Subscriptions and APIs ──",
+                            "  ── Другие · Подписки и API ──",
+                        ),
                     };
                     let hdr_padded = pad_right_cols(hdr, inner_w);
                     let hdr_line = if color == ColorMode::Plain {
@@ -1250,6 +1582,9 @@ fn render_model_picker_menu(
                 }
             }
 
+            if is_selected {
+                selected_row = Some(out.len());
+            }
             let pointer = if is_selected { "▸" } else { " " };
             let fav_ch = if is_fav { "★" } else { " " };
             let loc_ch = if opt.locality_local { "●" } else { "◆" };
@@ -1315,6 +1650,9 @@ fn render_model_picker_menu(
                 ));
             }
         } else {
+            if is_selected {
+                selected_row = Some(out.len());
+            }
             let pointer = if is_selected { "▸" } else { " " };
             let custom_plain = pad_right_cols(
                 &format!(
@@ -1330,11 +1668,15 @@ fn render_model_picker_menu(
     }
 
     out.push(card_bottom(
-        "↑↓ выбор · ←→ вкладки · Ctrl+F ★ · Enter применить · Esc закрыть",
+        tr(
+            "↑↓ select · ←→ tabs · Ctrl+F ★ · Enter apply · Esc close",
+            "↑↓ выбор · ←→ вкладки · Ctrl+F ★ · Enter применить · Esc закрыть",
+        ),
         w,
         color,
         theme,
     ));
+    selected_row
 }
 
 fn render_provider_picker_menu(
@@ -1345,7 +1687,8 @@ fn render_provider_picker_menu(
     color: ColorMode,
     theme: TuiTheme,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut selected_row = None;
     const MAX_VISIBLE: usize = 6;
     let matches = filtered_providers(items, filter);
     let inner_w = w.saturating_sub(2);
@@ -1354,12 +1697,22 @@ fn render_provider_picker_menu(
     } else {
         format!("{} / {}", cursor + 1, matches.len())
     };
-    out.push(card_top("Провайдеры", &meta, w, color, theme));
+    out.push(card_top(
+        tr("Providers", "Провайдеры"),
+        &meta,
+        w,
+        color,
+        theme,
+    ));
 
     let search = if filter.is_empty() {
-        " Поиск по названию или ID…".to_string()
+        tr(" Search by name or ID…", " Поиск по названию или ID…").to_string()
     } else {
-        format!(" Поиск: {}▏", sanitize_terminal_text(filter))
+        format!(
+            "{}{}▏",
+            tr(" Find:  ", " Поиск: "),
+            sanitize_terminal_text(filter)
+        )
     };
     let search = pad_right_cols(&search, inner_w);
     out.push(card_wrap_row(
@@ -1369,7 +1722,7 @@ fn render_provider_picker_menu(
     ));
 
     if matches.is_empty() {
-        let row = pad_right_cols(" Совпадений нет", inner_w);
+        let row = pad_right_cols(tr(" No matches", " Совпадений нет"), inner_w);
         out.push(card_wrap_row(&row, color, theme));
     } else {
         let start = cursor
@@ -1377,6 +1730,9 @@ fn render_provider_picker_menu(
             .min(matches.len().saturating_sub(MAX_VISIBLE));
         for (idx, item) in matches.iter().enumerate().skip(start).take(MAX_VISIBLE) {
             let selected = idx == cursor;
+            if selected {
+                selected_row = Some(out.len());
+            }
             let marker = if selected { "▸" } else { " " };
             let active = if item.active { "●" } else { " " };
             let row = format!(" {marker} {active} {} · {}", item.label, item.status);
@@ -1394,11 +1750,15 @@ fn render_provider_picker_menu(
         }
     }
     out.push(card_bottom(
-        "↑↓ выбрать · Enter применить · Esc закрыть",
+        tr(
+            "↑↓ select · Enter apply · Esc close",
+            "↑↓ выбрать · Enter применить · Esc закрыть",
+        ),
         w,
         color,
         theme,
     ));
+    selected_row
 }
 
 fn render_theme_picker_menu(
@@ -1408,22 +1768,26 @@ fn render_theme_picker_menu(
     w: usize,
     color: ColorMode,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut selected_row = None;
     let preview_theme = state.theme;
     let t = theme_tokens(preview_theme);
     let inner_w = w.saturating_sub(2);
 
     out.push(card_top(
-        "Выбор темы",
-        &format!("предпросмотр: {}", preview_theme.id()),
+        tr("Themes", "Выбор темы"),
+        &format!("{}: {}", tr("preview", "предпросмотр"), preview_theme.id()),
         w,
         color,
         preview_theme,
     ));
 
-    let name_col_w = 15usize;
+    let name_col_w = 15usize.min(inner_w.saturating_sub(10));
     for (idx, &candidate) in TuiTheme::ALL.iter().enumerate() {
         let is_selected = idx == cursor;
+        if is_selected {
+            selected_row = Some(out.len());
+        }
         let bg: Option<Rgb> = is_selected.then_some(t.selection);
         let pointer = if is_selected { "▸" } else { " " };
         let swatch = theme_swatch_bar(candidate, color);
@@ -1435,15 +1799,27 @@ fn render_theme_picker_menu(
             TuiTheme::Ceramic => "Ceramic",
             TuiTheme::HighContrast => "High Contrast",
         };
-        let badge_tag = if candidate == original_theme {
-            "✓ активна"
+        let badge_tag = if candidate == original_theme && inner_w >= 35 {
+            tr("✓ current", "✓ активна")
         } else {
             ""
         };
+        if inner_w < 40 {
+            let row = pad_right_cols(&format!(" {pointer} {short_name} {badge_tag}"), inner_w);
+            let role = if is_selected {
+                StyleRole::PopupSelected
+            } else {
+                StyleRole::Ink
+            };
+            out.push(card_wrap_row(
+                &style_themed(role, color, preview_theme, &row),
+                color,
+                preview_theme,
+            ));
+            continue;
+        }
         let tag_w = display_width(badge_tag);
-        let desc_budget = inner_w
-            .saturating_sub(3 + 4 + 2 + name_col_w + 2 + tag_w + 2)
-            .max(8);
+        let desc_budget = inner_w.saturating_sub(3 + 4 + 2 + name_col_w + 2 + tag_w + 2);
         let name_txt = pad_right_cols(short_name, name_col_w);
         let desc_txt = pad_right_cols(candidate.description_ru(), desc_budget);
 
@@ -1498,11 +1874,15 @@ fn render_theme_picker_menu(
     }
 
     out.push(card_bottom(
-        "↑↓ предпросмотр на лету · Enter применить · Esc отменить",
+        tr(
+            "↑↓ preview · Enter apply · Esc cancel",
+            "↑↓ предпросмотр на лету · Enter применить · Esc отменить",
+        ),
         w,
         color,
         preview_theme,
     ));
+    selected_row
 }
 
 fn render_config_menu(
@@ -1511,102 +1891,143 @@ fn render_config_menu(
     w: usize,
     color: ColorMode,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut selected_row = None;
     let theme = state.theme;
     let t = theme_tokens(theme);
     let inner_w = w.saturating_sub(2);
 
-    out.push(card_top("Настройки сессии", "", w, color, theme));
+    out.push(card_top(
+        tr("Session settings", "Настройки сессии"),
+        "",
+        w,
+        color,
+        theme,
+    ));
 
-    let rows: [(&str, String, String); CONFIG_ITEMS_COUNT] = [
-        (
-            "Модель и провайдер",
-            format!("{} ({})", state.model, state.provider.short_label()),
-            "Enter открыть ▸".into(),
-        ),
-        (
-            "Уровень усилий",
-            state.effort.label_ru().to_string(),
-            format!("◀ {} ▶", state.effort.id()),
-        ),
-        (
-            "Тема оформления",
-            state.theme.label_ru().to_string(),
-            format!("◀ {} ▶", state.theme.id()),
-        ),
-        (
-            "Стиль логотипа",
-            state.prefs.logo_mode.label_ru().to_string(),
-            "◀ сменить ▶".into(),
-        ),
-        (
-            "Плотность диалога",
-            state.density.label_ru().to_string(),
-            "◀ сменить ▶".into(),
-        ),
-        (
-            "Устройство (GPU/CPU)",
-            state.device.label_ru().to_string(),
-            format!("◀ {} ▶", state.device.id()),
-        ),
-        (
-            "Доступ к файлам",
-            human_policy_ru(state.policy).to_string(),
-            "◀ сменить ▶".into(),
-        ),
-        (
-            "Запуск кода",
-            human_exec_ru(state.exec_policy).to_string(),
-            "◀ сменить ▶".into(),
-        ),
-        (
-            "Окно контекста",
-            format!("{}K токенов", state.limits.max_context_tokens / 1024),
-            "◀ 8K..1024K ▶".into(),
-        ),
-        (
-            "Лимит шагов хода",
-            if state.limits.max_steps == 0 {
-                "Без лимита (∞ шагов)".into()
-            } else {
-                format!("{} шагов", state.limits.max_steps)
-            },
-            "◀ ∞ / 8..256 ▶".into(),
-        ),
-        (
-            "Внешний канал",
-            if state.allow_external {
-                "Разрешён (/consent on)".into()
-            } else {
-                "Запрещён (локально)".into()
-            },
-            if state.allow_external {
-                "◀ Вкл ▶".into()
-            } else {
-                "◀ Выкл ▶".into()
-            },
-        ),
-        (
-            "Динамический режим",
-            if state.dynamic_interaction_enabled {
-                "Включён (Esc — стоп)".into()
-            } else {
-                "Выключен по умолчанию".into()
-            },
-            if state.dynamic_interaction_enabled {
-                "◀ Вкл ▶".into()
-            } else {
-                "◀ Выкл ▶".into()
-            },
-        ),
-    ];
+    let items = state.config_menu_items();
+    let effort_caps = state.active_effort_caps();
+    let rows: Vec<(&str, String, String)> = items
+        .iter()
+        .map(|item| match item {
+            ConfigItemKind::ModelAndProvider => (
+                tr("Model and provider", "Модель и провайдер"),
+                format!("{} ({})", state.model, state.provider.short_label()),
+                tr("Enter to open ▸", "Enter открыть ▸").into(),
+            ),
+            ConfigItemKind::ReasoningEffort => {
+                let cur = state.active_native_effort().unwrap_or_default();
+                let list = effort_caps.supported_levels.join(",");
+                (
+                    tr("Reasoning effort", "Уровень усилий"),
+                    format!("{cur} [{list}]"),
+                    "◀ change ▶".into(),
+                )
+            }
+            ConfigItemKind::ExecutionMode => (
+                tr("Execution mode", "Режим выполнения"),
+                state.execution_mode.label_ru().to_string(),
+                "◀ STD / PERSIST ▶".into(),
+            ),
+            ConfigItemKind::Theme => (
+                tr("Theme", "Тема оформления"),
+                state.theme.label_ru().to_string(),
+                format!("◀ {} ▶", state.theme.id()),
+            ),
+            ConfigItemKind::Logo => (
+                tr("Logo", "Стиль логотипа"),
+                state.prefs.logo_mode.label_ru().to_string(),
+                tr("◀ change ▶", "◀ сменить ▶").into(),
+            ),
+            ConfigItemKind::Density => (
+                tr("Chat density", "Плотность диалога"),
+                state.density.label_ru().to_string(),
+                tr("◀ change ▶", "◀ сменить ▶").into(),
+            ),
+            ConfigItemKind::Device => (
+                tr("Device (GPU/CPU)", "Устройство (GPU/CPU)"),
+                state.device.label_ru().to_string(),
+                format!("◀ {} ▶", state.device.id()),
+            ),
+            ConfigItemKind::FilePolicy => (
+                tr("File access", "Доступ к файлам"),
+                human_policy_ru(state.policy).to_string(),
+                tr("◀ change ▶", "◀ сменить ▶").into(),
+            ),
+            ConfigItemKind::ExecPolicy => (
+                tr("Execution", "Запуск кода"),
+                human_exec_ru(state.exec_policy).to_string(),
+                tr("◀ change ▶", "◀ сменить ▶").into(),
+            ),
+            ConfigItemKind::ContextWindow => (
+                tr("Context window", "Окно контекста"),
+                format!(
+                    "{}K {}",
+                    state.limits.max_context_tokens / 1024,
+                    tr("tokens", "токенов")
+                ),
+                "◀ 8K..1024K ▶".into(),
+            ),
+            ConfigItemKind::StepLimit => (
+                tr("Step limit", "Лимит шагов хода"),
+                if state.execution_mode.is_persistent() || state.limits.max_steps == 0 {
+                    tr("Unlimited steps", "Без лимита (∞ шагов)").into()
+                } else {
+                    format!("{} {}", state.limits.max_steps, tr("steps", "шагов"))
+                },
+                "◀ ∞ / 8..256 ▶".into(),
+            ),
+            ConfigItemKind::ExternalConsent => (
+                tr("External requests", "Внешний канал"),
+                if state.allow_external {
+                    tr("Allowed (/consent on)", "Разрешён (/consent on)").into()
+                } else {
+                    tr("Local only", "Запрещён (локально)").into()
+                },
+                if state.allow_external {
+                    tr("◀ On ▶", "◀ Вкл ▶").into()
+                } else {
+                    tr("◀ Off ▶", "◀ Выкл ▶").into()
+                },
+            ),
+            ConfigItemKind::PureModelsOnly => (
+                tr("Pure models only", "Только чистые модели"),
+                if state.prefs.pure_models_only {
+                    tr("On (CLI wrappers off)", "Вкл (без CLI-обёрток)").into()
+                } else {
+                    tr("Off (API + CLI subs)", "Выкл (API + подписки)").into()
+                },
+                if state.prefs.pure_models_only {
+                    tr("◀ On ▶", "◀ Вкл ▶").into()
+                } else {
+                    tr("◀ Off ▶", "◀ Выкл ▶").into()
+                },
+            ),
+            ConfigItemKind::DynamicMode => (
+                tr("Dynamic mode", "Динамический режим"),
+                if state.dynamic_interaction_enabled {
+                    tr("On (Esc cancels turn)", "Включён (Esc — стоп)").into()
+                } else {
+                    tr("Off", "Выключен по умолчанию").into()
+                },
+                if state.dynamic_interaction_enabled {
+                    tr("◀ On ▶", "◀ Вкл ▶").into()
+                } else {
+                    tr("◀ Off ▶", "◀ Выкл ▶").into()
+                },
+            ),
+        })
+        .collect();
 
-    let label_w = 21usize;
+    let label_w = inner_w.saturating_sub(10).min(21);
     let ctrl_w = if inner_w >= 76 { 16usize } else { 0usize };
-    let val_w = inner_w.saturating_sub(3 + label_w + 2 + ctrl_w + 2).max(12);
+    let val_w = inner_w.saturating_sub(3 + label_w + 2 + ctrl_w + 2);
 
     for (idx, (label, val, ctrl)) in rows.iter().enumerate() {
         let is_selected = idx == cursor;
+        if is_selected {
+            selected_row = Some(out.len());
+        }
         let bg: Option<Rgb> = is_selected.then_some(t.selection);
         let pointer = if is_selected { "▸" } else { " " };
         let lbl_txt = pad_right_cols(label, label_w);
@@ -1679,11 +2100,15 @@ fn render_config_menu(
     }
 
     out.push(card_bottom(
-        "↑↓ параметр · ←→ изменить · Enter открыть · Esc сохранить",
+        tr(
+            "↑↓ option · ←→ change · Enter open · Esc save",
+            "↑↓ параметр · ←→ изменить · Enter открыть · Esc сохранить",
+        ),
         w,
         color,
         theme,
     ));
+    selected_row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1696,18 +2121,19 @@ fn render_session_picker_menu(
     w: usize,
     color: ColorMode,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut selected_row = None;
     let theme = state.theme;
     let t = theme_tokens(theme);
     let inner_w = w.saturating_sub(2);
     let indices = filtered_session_indices(&state.saved_state.chats, state.session_idx, filter);
 
-    let meta = format!("{} сес.", indices.len());
-    out.push(card_top("Сессии", &meta, w, color, theme));
+    let meta = format!("{} {}", indices.len(), tr("sessions", "сес."));
+    out.push(card_top(tr("Sessions", "Сессии"), &meta, w, color, theme));
 
     // Строка поиска или встроенного переименования
     if let Some(buf) = rename_buf {
-        let prompt = format!(" Новое имя: {buf}▏");
+        let prompt = format!("{}{buf}▏", tr(" New name: ", " Новое имя: "));
         let clipped = truncate_cols(&prompt, inner_w);
         if color == ColorMode::Plain {
             out.push(card_wrap_row(
@@ -1717,7 +2143,12 @@ fn render_session_picker_menu(
             ));
         } else {
             let mut l = StyledLine::new();
-            l.push_styled(StyleRole::BrandText, color, theme, " Новое имя: ");
+            l.push_styled(
+                StyleRole::BrandText,
+                color,
+                theme,
+                tr(" New name: ", " Новое имя: "),
+            );
             l.push_styled(
                 StyleRole::Ink,
                 color,
@@ -1728,7 +2159,13 @@ fn render_session_picker_menu(
             out.push(card_row_padded(&l.styled, l.vis_w, inner_w, color, theme));
         }
     } else if filter.is_empty() {
-        let ph = truncate_cols(" Поиск: введите название, модель или ID сессии…", inner_w);
+        let ph = truncate_cols(
+            tr(
+                " Search by title, model or session ID…",
+                " Поиск: введите название, модель или ID сессии…",
+            ),
+            inner_w,
+        );
         if color == ColorMode::Plain {
             out.push(card_wrap_row(&pad_right_cols(&ph, inner_w), color, theme));
         } else {
@@ -1739,11 +2176,11 @@ fn render_session_picker_menu(
     } else {
         let q = truncate_cols(filter, inner_w.saturating_sub(11));
         if color == ColorMode::Plain {
-            let s = format!(" Поиск: {q}▏");
+            let s = format!("{}{q}▏", tr(" Find:  ", " Поиск: "));
             out.push(card_wrap_row(&pad_right_cols(&s, inner_w), color, theme));
         } else {
             let mut l = StyledLine::new();
-            l.push_styled(StyleRole::Muted, color, theme, " Поиск: ");
+            l.push_styled(StyleRole::Muted, color, theme, tr(" Find:  ", " Поиск: "));
             l.push_styled(StyleRole::Ink, color, theme, &q);
             l.push_styled(StyleRole::Brand, color, theme, "▏");
             out.push(card_row_padded(&l.styled, l.vis_w, inner_w, color, theme));
@@ -1761,7 +2198,13 @@ fn render_session_picker_menu(
     }
 
     if indices.is_empty() {
-        let msg = truncate_cols(" Совпадений нет · Ctrl+N создать новую сессию", inner_w);
+        let msg = truncate_cols(
+            tr(
+                " No matches · Ctrl+N new session",
+                " Совпадений нет · Ctrl+N создать новую сессию",
+            ),
+            inner_w,
+        );
         if color == ColorMode::Plain {
             out.push(card_wrap_row(&pad_right_cols(&msg, inner_w), color, theme));
         } else {
@@ -1781,14 +2224,19 @@ fn render_session_picker_menu(
             34usize
         } else if inner_w >= 64 {
             24usize
-        } else {
+        } else if inner_w >= 42 {
             14usize
+        } else {
+            0
         };
-        let title_w = inner_w.saturating_sub(6 + meta_w + 2).max(16);
+        let title_w = inner_w.saturating_sub(8 + meta_w);
 
         for (pos, &chat_idx) in indices[win_start..win_end].iter().enumerate() {
             let abs_pos = win_start + pos;
             let is_selected = abs_pos == sel;
+            if is_selected {
+                selected_row = Some(out.len());
+            }
             let is_active = chat_idx == state.session_idx;
             let chat = &state.saved_state.chats[chat_idx];
             let is_confirm_del = confirm_delete == Some(chat.id);
@@ -1802,7 +2250,7 @@ fn render_session_picker_menu(
             let model_short = truncate_cols(&session_model_label(chat), 16);
             let msgs = chat.messages.len();
             let raw_meta = if is_confirm_del {
-                "Del ещё раз — удалить!".to_string()
+                tr("Del again to delete", "Del ещё раз — удалить!").to_string()
             } else if inner_w >= 86 {
                 let mut parts = Vec::new();
                 if !rel.is_empty() {
@@ -1888,22 +2336,398 @@ fn render_session_picker_menu(
     }
 
     let footer = if rename_buf.is_some() {
-        "Enter сохранить название · Esc отмена"
+        tr(
+            "Enter save title · Esc cancel",
+            "Enter сохранить название · Esc отмена",
+        )
     } else if confirm_delete.is_some() {
-        "Del / Ctrl+D подтвердить удаление · ↑↓ / Esc отмена"
+        tr(
+            "Del / Ctrl+D confirm delete · ↑↓ / Esc cancel",
+            "Del / Ctrl+D подтвердить удаление · ↑↓ / Esc отмена",
+        )
     } else {
-        "↑↓ выбор · Enter открыть · Ctrl+N новая · Ctrl+E имя · Ctrl+B ветка · Del удалить · Esc"
+        tr(
+            "↑↓ select · Enter open · Ctrl+N new · Ctrl+E rename · Ctrl+B fork · Del delete · Esc",
+            "↑↓ выбор · Enter открыть · Ctrl+N новая · Ctrl+E имя · Ctrl+B ветка · Del удалить · Esc",
+        )
     };
     out.push(card_bottom(footer, w, color, theme));
+    selected_row
 }
 
-fn render_slash_menu(state: &TuiState, w: usize, color: ColorMode, out: &mut Vec<String>) {
+fn short_role_tag(role: &str) -> &'static str {
+    let lower = role.to_ascii_lowercase();
+    if lower.contains("research") {
+        "RSCH"
+    } else if lower.contains("arch") {
+        "ARCH"
+    } else if lower.contains("implement") || lower.contains("coder") {
+        "IMPL"
+    } else if lower.contains("review") {
+        "REVW"
+    } else if lower.contains("verif") || lower.contains("test") {
+        "VERF"
+    } else if lower.contains("debug") {
+        "DBGR"
+    } else if lower.contains("perf") {
+        "PERF"
+    } else if lower.contains("doc") {
+        "DOCS"
+    } else {
+        "WORK"
+    }
+}
+
+fn render_swarm_live_board(
+    snap: &crate::agent::SwarmLiveSnapshot,
+    state: &TuiState,
+    w: usize,
+    budget_rows: usize,
+    color: ColorMode,
+    out: &mut Vec<String>,
+) {
+    if budget_rows < 4 || w < 40 {
+        return;
+    }
+    let theme = state.theme;
+    let inner_w = w.saturating_sub(2);
+    let done_cnt = snap
+        .workers
+        .iter()
+        .filter(|wk| wk.status == SwarmWorkerStatus::Done)
+        .count();
+    let right_meta = if snap.tokens_saved_est > 0 {
+        format!(
+            "волна {}/{} · {}/{} · -{} ток",
+            snap.wave_current,
+            snap.wave_total.max(1),
+            done_cnt,
+            snap.workers.len(),
+            snap.tokens_saved_est
+        )
+    } else {
+        format!(
+            "волна {}/{} · {}/{} агентов",
+            snap.wave_current,
+            snap.wave_total.max(1),
+            done_cnt,
+            snap.workers.len()
+        )
+    };
+    out.push(card_top("KAIC Swarm 3.0", &right_meta, w, color, theme));
+
+    let frames = if color == ColorMode::Plain {
+        SPINNER_ASCII
+    } else {
+        SPINNER_UNICODE
+    };
+    let spin = frames[state.anim_tick % frames.len()];
+
+    let max_worker_rows = budget_rows.saturating_sub(2).min(5).max(1);
+    for wk in snap.workers.iter().take(max_worker_rows) {
+        let (glyph, status_role) = match wk.status {
+            SwarmWorkerStatus::Queued => ("⋯", StyleRole::Muted),
+            SwarmWorkerStatus::Running => (spin, StyleRole::Brand),
+            SwarmWorkerStatus::Done => ("✓", StyleRole::Ok),
+            SwarmWorkerStatus::Failed => ("✕", StyleRole::Err),
+            SwarmWorkerStatus::Reassigned => ("↻", StyleRole::Warn),
+        };
+        let role_tag = short_role_tag(&wk.role);
+        let locality = if wk.is_local { "local" } else { "cloud" };
+        let time_s = if wk.elapsed_ms > 0 {
+            format!("{:.1}s", wk.elapsed_ms as f32 / 1000.0)
+        } else {
+            wk.status.label_ru().to_string()
+        };
+        let eff_suffix = wk
+            .reasoning_effort
+            .as_deref()
+            .map(|e| format!(" [{e}]"))
+            .unwrap_or_default();
+        let left_pfx = format!(
+            " {glyph} [{role_tag}] {}{eff_suffix} ({locality}) ",
+            wk.model_label
+        );
+        let left_clipped = truncate_cols(&sanitize_terminal_text(&left_pfx), inner_w / 2 + 8);
+        let action_budget =
+            inner_w.saturating_sub(display_width(&left_clipped) + display_width(&time_s) + 4);
+        let act = truncate_cols(&sanitize_terminal_text(&wk.current_action), action_budget);
+        let pad_len = inner_w.saturating_sub(
+            display_width(&left_clipped) + display_width(&act) + display_width(&time_s) + 2,
+        );
+        let row_plain = format!("{left_clipped}{act}{} {time_s} ", " ".repeat(pad_len));
+        if color == ColorMode::Plain {
+            out.push(card_wrap_row(
+                &pad_right_cols(&row_plain, inner_w),
+                color,
+                theme,
+            ));
+        } else {
+            let g_st = style_themed(status_role, color, theme, &format!(" {glyph} "));
+            let r_st = style_themed(StyleRole::Keycap, color, theme, &format!(" {role_tag} "));
+            let rest_left = truncate_cols(
+                &format!(" {} ({locality}) ", sanitize_terminal_text(&wk.model_label)),
+                inner_w / 2,
+            );
+            let m_st = style_themed(
+                if wk.is_local {
+                    StyleRole::ModelLocal
+                } else {
+                    StyleRole::ModelCloud
+                },
+                color,
+                theme,
+                &rest_left,
+            );
+            let vis = 3 + display_width(role_tag) + 2 + display_width(&rest_left);
+            let act_b = inner_w.saturating_sub(vis + display_width(&time_s) + 3);
+            let act_c = truncate_cols(&sanitize_terminal_text(&wk.current_action), act_b);
+            let pad = " ".repeat(
+                inner_w.saturating_sub(vis + display_width(&act_c) + display_width(&time_s) + 2),
+            );
+            let a_st = style_themed(StyleRole::Muted, color, theme, &act_c);
+            let t_st = style_themed(status_role, color, theme, &format!(" {time_s} "));
+            out.push(card_wrap_row(
+                &format!("{g_st}{r_st}{m_st}{a_st}{pad}{t_st}"),
+                color,
+                theme,
+            ));
+        }
+    }
+
+    let bottom_hint = if !snap.conflicts.is_empty() {
+        format!("Конфликты файлов: {}", snap.conflicts.join(", "))
+    } else if let Some(ver) = snap.verification {
+        format!("Верификация роя: {}", ver.label_ru())
+    } else {
+        format!(
+            "Цель: {}",
+            truncate_cols(
+                &sanitize_terminal_text(&snap.goal),
+                inner_w.saturating_sub(10)
+            )
+        )
+    };
+    out.push(card_bottom(&bottom_hint, w, color, theme));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_skill_picker_menu(
+    category: SkillCategory,
+    filter: &str,
+    cursor: usize,
+    items: &[SkillEntry],
+    state: &TuiState,
+    w: usize,
+    color: ColorMode,
+    out: &mut Vec<String>,
+) -> Option<usize> {
+    let mut selected_row = None;
+    let theme = state.theme;
+    let t = theme_tokens(theme);
+    let inner_w = w.saturating_sub(2);
+    let indices = filtered_skill_indices(items, category, filter, &state.active_skills);
+
+    let auto_lbl = if state.prefs.auto_skills_enabled {
+        "auto: ВКЛ"
+    } else {
+        "auto: ВЫКЛ"
+    };
+    let right_meta = format!(
+        "активно: {} · {auto_lbl} · {} шт.",
+        state.active_skills.len(),
+        indices.len()
+    );
+    out.push(card_top(
+        "Каталог скиллов (Ctrl+K)",
+        &right_meta,
+        w,
+        color,
+        theme,
+    ));
+
+    // Вкладки категорий
+    let mut tab_styled = String::from(" ");
+    let mut tab_vis_w = 1usize;
+    for cat in SkillCategory::ALL {
+        let lbl = cat.label_ru();
+        let pill = format!(" {lbl} ");
+        let pw = display_width(&pill);
+        if tab_vis_w + pw + 1 > inner_w {
+            break;
+        }
+        if *cat == category {
+            if color == ColorMode::Plain {
+                let s = format!("[{lbl}]");
+                tab_vis_w += display_width(&s) + 1;
+                tab_styled.push_str(&s);
+                tab_styled.push(' ');
+            } else {
+                tab_styled.push_str(&style_themed(StyleRole::BrandBadge, color, theme, &pill));
+                tab_styled.push(' ');
+                tab_vis_w += pw + 1;
+            }
+        } else if color == ColorMode::Plain {
+            tab_styled.push_str(&pill);
+            tab_styled.push(' ');
+            tab_vis_w += pw + 1;
+        } else {
+            tab_styled.push_str(&style_themed(StyleRole::Muted, color, theme, &pill));
+            tab_styled.push(' ');
+            tab_vis_w += pw + 1;
+        }
+    }
+    if tab_vis_w < inner_w {
+        tab_styled.push_str(&" ".repeat(inner_w - tab_vis_w));
+    }
+    out.push(card_wrap_row(&tab_styled, color, theme));
+
+    // Поисковая строка
+    let search_inner = if filter.is_empty() {
+        let ph = truncate_cols(
+            "фильтр по имени, тегу или описанию…",
+            inner_w.saturating_sub(10),
+        );
+        let pad = " ".repeat(inner_w.saturating_sub(9 + display_width(&ph)));
+        if color == ColorMode::Plain {
+            format!("  Поиск: {ph}{pad}")
+        } else {
+            format!(
+                "{}{}{pad}",
+                style_themed(StyleRole::Muted, color, theme, "  Поиск: "),
+                style_themed(StyleRole::Muted, color, theme, &ph)
+            )
+        }
+    } else {
+        let clean_f = truncate_cols(&sanitize_terminal_text(filter), inner_w.saturating_sub(11));
+        let pad = " ".repeat(inner_w.saturating_sub(10 + display_width(&clean_f)));
+        if color == ColorMode::Plain {
+            format!("  Поиск: {clean_f}▏{pad}")
+        } else {
+            format!(
+                "{}{}{}{pad}",
+                style_themed(StyleRole::Muted, color, theme, "  Поиск: "),
+                style_themed(StyleRole::Ink, color, theme, &clean_f),
+                style_themed(StyleRole::Brand, color, theme, "▏"),
+            )
+        }
+    };
+    out.push(card_wrap_row(&search_inner, color, theme));
+    out.push(card_sep(w, color, theme));
+
+    if indices.is_empty() {
+        let empty = pad_right_cols(
+            "  Скиллы не найдены. Используйте `/skills new <id>` или переключите вкладку ←/→.",
+            inner_w,
+        );
+        out.push(card_wrap_row(
+            &style_themed(StyleRole::Muted, color, theme, &empty),
+            color,
+            theme,
+        ));
+    } else {
+        let cur = cursor.min(indices.len().saturating_sub(1));
+        for (row_idx, &item_idx) in indices.iter().enumerate() {
+            let s = &items[item_idx];
+            let is_selected = row_idx == cur;
+            if is_selected {
+                selected_row = Some(out.len());
+            }
+            let is_active = state.active_skills.iter().any(|id| id == &s.id);
+            let chk = if is_active { "[✓]" } else { "[ ]" };
+            let ptr = if is_selected { " ❯ " } else { "   " };
+            let tag = format!("[{}] ~{}т", s.layer.badge(), s.approx_tokens);
+            let id_w = inner_w.saturating_sub(display_width(&tag) + 12).min(28);
+            let id_clipped = truncate_cols(&sanitize_terminal_text(&s.id), id_w);
+            let desc_b = inner_w.saturating_sub(
+                display_width(ptr)
+                    + display_width(chk)
+                    + display_width(&id_clipped)
+                    + display_width(&tag)
+                    + 6,
+            );
+            let desc_c = if desc_b >= 10 {
+                format!(
+                    " · {}",
+                    truncate_cols(
+                        &sanitize_terminal_text(&s.description),
+                        desc_b.saturating_sub(3)
+                    )
+                )
+            } else {
+                String::new()
+            };
+            let used = display_width(ptr)
+                + display_width(chk)
+                + 1
+                + display_width(&id_clipped)
+                + display_width(&desc_c)
+                + display_width(&tag)
+                + 2;
+            let gap = " ".repeat(inner_w.saturating_sub(used));
+            if color == ColorMode::Plain {
+                let row_str = format!("{ptr}{chk} {id_clipped}{desc_c}{gap} {tag} ");
+                out.push(card_wrap_row(
+                    &pad_right_cols(&row_str, inner_w),
+                    color,
+                    theme,
+                ));
+            } else {
+                let bg: Option<Rgb> = is_selected.then_some(t.selection);
+                let p_seg = style_rgb(
+                    if is_selected { t.brand } else { t.ink_muted },
+                    bg,
+                    is_selected,
+                    color,
+                    "",
+                    ptr,
+                );
+                let c_seg = style_rgb(
+                    if is_active { t.signal_ok } else { t.ink_muted },
+                    bg,
+                    is_active,
+                    color,
+                    "",
+                    chk,
+                );
+                let i_seg = style_rgb(
+                    if is_selected { t.brand_text } else { t.ink },
+                    bg,
+                    is_selected,
+                    color,
+                    "",
+                    &format!(" {id_clipped}"),
+                );
+                let d_seg = style_rgb(t.ink_muted, bg, false, color, "", &desc_c);
+                let g_seg = style_rgb(t.ink_muted, bg, false, color, "", &gap);
+                let t_seg = style_rgb(t.ink_muted, bg, false, color, "", &format!(" {tag} "));
+                out.push(card_wrap_row(
+                    &format!("{p_seg}{c_seg}{i_seg}{d_seg}{g_seg}{t_seg}"),
+                    color,
+                    theme,
+                ));
+            }
+        }
+    }
+
+    let footer = "↑↓ выбор · ←→ вкладки · Space/Enter вкл · Ctrl+A автоподбор · Esc закрыть";
+    out.push(card_bottom(footer, w, color, theme));
+    selected_row
+}
+
+fn render_slash_menu(
+    state: &TuiState,
+    w: usize,
+    color: ColorMode,
+    out: &mut Vec<String>,
+) -> Option<usize> {
+    let mut selected_row = None;
     let theme = state.theme;
     let t = theme_tokens(theme);
     let inner_w = w.saturating_sub(2);
     let matches = matching_slash_commands(&state.input);
     if matches.is_empty() {
-        return;
+        return None;
     }
 
     let max_vis = 7usize;
@@ -1914,23 +2738,30 @@ fn render_slash_menu(state: &TuiState, w: usize, color: ColorMode, out: &mut Vec
     let win_end = (win_start + max_vis).min(matches.len());
 
     let meta = format!("{} / {}", sel + 1, matches.len());
-    out.push(card_sep_labeled("Команды", &meta, w, color, theme));
+    out.push(card_sep_labeled(
+        tr("Commands", "Команды"),
+        &meta,
+        w,
+        color,
+        theme,
+    ));
 
-    let cmd_col_w = 12usize;
+    let cmd_col_w = inner_w.saturating_sub(7).min(12);
     let sc_col_w = if inner_w >= 64 { 14usize } else { 0usize };
-    let desc_col_w = inner_w
-        .saturating_sub(3 + cmd_col_w + 2 + sc_col_w + 2)
-        .max(10);
+    let desc_col_w = inner_w.saturating_sub(3 + cmd_col_w + 2 + sc_col_w + 2);
 
     for (vis_i, &cmd_idx) in matches[win_start..win_end].iter().enumerate() {
         let actual_i = win_start + vis_i;
         let is_selected = actual_i == sel;
+        if is_selected {
+            selected_row = Some(out.len());
+        }
         let bg: Option<Rgb> = is_selected.then_some(t.selection);
         let def = &SLASH_COMMANDS[cmd_idx];
         let pointer = if is_selected { "▸" } else { " " };
 
         let cmd_txt = pad_right_cols(def.cmd, cmd_col_w);
-        let desc_txt = pad_right_cols(def.desc, desc_col_w);
+        let desc_txt = pad_right_cols(def.description(), desc_col_w);
         let right_hint = if !def.shortcut.is_empty() {
             def.shortcut
         } else if is_selected && matches.len() == 1 {
@@ -2012,11 +2843,18 @@ fn render_slash_menu(state: &TuiState, w: usize, color: ColorMode, out: &mut Vec
     }
 
     let footer_hint = if matches.len() == 1 {
-        "Enter открыть · Tab ввести аргумент вручную · Esc закрыть"
+        tr(
+            "Enter open · Tab enter argument · Esc close",
+            "Enter открыть · Tab ввести аргумент вручную · Esc закрыть",
+        )
     } else {
-        "↑↓ выбор · Enter выполнить · Tab дополнить · Esc закрыть"
+        tr(
+            "↑↓ select · Enter run · Tab complete · Esc close",
+            "↑↓ выбор · Enter выполнить · Tab дополнить · Esc закрыть",
+        )
     };
     out.push(card_bottom(footer_hint, w, color, theme));
+    selected_row
 }
 
 fn render_subtle_hint_text(state: &TuiState) -> String {
@@ -2025,36 +2863,41 @@ fn render_subtle_hint_text(state: &TuiState) -> String {
         parts.push(sanitize_terminal_text(state.status_line.trim()));
     }
     if state.busy {
-        parts.push("Esc остановить".to_string());
-        parts.push("Ctrl+O инструмент".to_string());
+        parts.push(tr("Esc cancel", "Esc остановить").to_string());
+        parts.push(tr("Ctrl+O tools", "Ctrl+O инструмент").to_string());
     } else if parts.is_empty() {
-        parts.push("/ команды".to_string());
-        parts.push("Ctrl+P модель".to_string());
-        parts.push("Ctrl+R сессии".to_string());
-        parts.push("Ctrl+G тема".to_string());
-        parts.push("Ctrl+S настройки".to_string());
+        parts.push(tr("/ commands", "/ команды").to_string());
+        parts.push(tr("Ctrl+P model", "Ctrl+P модель").to_string());
+        parts.push(tr("Ctrl+K skills", "Ctrl+K скиллы").to_string());
+        parts.push(tr("Ctrl+R sessions", "Ctrl+R сессии").to_string());
+        parts.push(tr("Ctrl+G theme", "Ctrl+G тема").to_string());
+        parts.push(tr("Ctrl+S settings", "Ctrl+S настройки").to_string());
     } else {
-        parts.push("Ctrl+P модель".to_string());
-        parts.push("Ctrl+G тема".to_string());
+        parts.push(tr("Ctrl+P model", "Ctrl+P модель").to_string());
+        parts.push(tr("Ctrl+K skills", "Ctrl+K скиллы").to_string());
+        parts.push(tr("Ctrl+G theme", "Ctrl+G тема").to_string());
         if state
             .transcript
             .iter()
             .any(|i| matches!(i, TranscriptItem::Tool(_)))
         {
-            parts.push("Ctrl+O инструмент".to_string());
+            parts.push(tr("Ctrl+O tools", "Ctrl+O инструмент").to_string());
         }
+    }
+    if !state.busy {
+        let photo_hint = if state.pending_photos.is_empty() {
+            tr("Ctrl+V image", "Ctrl+V фото")
+        } else {
+            tr("Backspace remove image", "Backspace убрать фото")
+        };
+        parts.insert(0, photo_hint.to_string());
     }
     parts.join(" · ")
 }
 
 /// Полный снимок inline-представления (приветственная секция + диалог + живая панель композера/меню)
 /// для детерминированных проверок рендеринга на разных размерах терминала.
-pub fn render_inline_view(
-    state: &TuiState,
-    cols: u16,
-    _rows: u16,
-    color: ColorMode,
-) -> Vec<String> {
+pub fn render_inline_view(state: &TuiState, cols: u16, rows: u16, color: ColorMode) -> Vec<String> {
     let proto = match state.prefs.logo_mode {
         LogoMode::Auto => Some(LogoProtocol::HalfBlock),
         other => other.resolve(color),
@@ -2069,7 +2912,7 @@ pub fn render_inline_view(
             color,
         ));
     }
-    out.extend(render_live_chrome(state, cols, color));
+    out.extend(render_live_chrome(state, cols, rows, color));
     out
 }
 
@@ -2156,12 +2999,13 @@ fn format_transcript_item(
                     (add, del)
                 })
                 .unwrap_or((0, 0));
-            let stat_plain = if diff_added > 0 || diff_removed > 0 {
+            let show_stat = w >= 38 && (diff_added > 0 || diff_removed > 0);
+            let stat_plain = if show_stat {
                 format!(" (+{diff_added} -{diff_removed})")
             } else {
                 String::new()
             };
-            let collapse_hint = if !entry.expanded && hidden_lines > 0 {
+            let collapse_hint = if w >= 56 && !entry.expanded && hidden_lines > 0 {
                 format!(" ({hidden_lines} стр. · Ctrl+O)")
             } else {
                 String::new()
@@ -2183,7 +3027,7 @@ fn format_transcript_item(
                     w,
                 ));
             } else {
-                let stat_styled = if diff_added > 0 || diff_removed > 0 {
+                let stat_styled = if show_stat {
                     format!(
                         " ({} {})",
                         style_themed(StyleRole::Ok, color, theme, &format!("+{diff_added}")),
@@ -2263,7 +3107,7 @@ fn format_transcript_item(
         TranscriptItem::Subtask(st) => {
             let number = st.number().unwrap_or(1);
             let slot = (number.saturating_sub(1) % crate::agent::MAX_SUBTASKS) as u8;
-            let agent_label = format!("Подзадача #{number}");
+            let agent_label = format!("{} #{number}", tr("Subtask", "Подзадача"));
             let status_ru = st.status_label();
             let role = match st.status.as_str() {
                 _ if st.verified => StyleRole::Ok,
@@ -2289,6 +3133,65 @@ fn format_transcript_item(
                     style_themed(StyleRole::Ink, color, theme, &title_clipped),
                     style_themed(role, color, theme, status_ru),
                 ));
+            }
+        }
+        TranscriptItem::Arena(report) => {
+            let meta = format!(
+                "{} мод. · {:.1}s",
+                report.candidates.len(),
+                report.elapsed_ms as f32 / 1000.0
+            );
+            out.push(card_top("Арена моделей", &meta, w, color, theme));
+            let inner_w = w.saturating_sub(2);
+            for (idx, cand) in report.candidates.iter().enumerate() {
+                let is_winner = report
+                    .winner_id
+                    .as_deref()
+                    .is_some_and(|wid| wid == cand.candidate_id);
+                let mark = if is_winner { "★" } else { "·" };
+                let build_ch = if cand.compiles { "✓" } else { "✕" };
+                let tests_txt = format!(
+                    "{}/{}",
+                    cand.tests_passed,
+                    cand.tests_passed + cand.tests_failed
+                );
+                let diff_txt = format!("+{} -{}", cand.diff_lines_added, cand.diff_lines_removed);
+                let t_txt = format!("{:.1}s", cand.duration_ms as f32 / 1000.0);
+                let win_tag = if is_winner {
+                    " ПОБЕДИТЕЛЬ"
+                } else {
+                    ""
+                };
+                let raw_row = format!(
+                    " {mark} #{} {} · сборка {build_ch} · тесты {tests_txt} · {diff_txt} · {t_txt}{win_tag}",
+                    idx + 1,
+                    sanitize_terminal_text(&cand.label)
+                );
+                let clipped = pad_right_cols(&truncate_cols(&raw_row, inner_w), inner_w);
+                let role = if is_winner {
+                    StyleRole::Ok
+                } else if cand.error.is_some() || cand.tests_failed > 0 {
+                    StyleRole::Err
+                } else {
+                    StyleRole::Muted
+                };
+                out.push(card_wrap_row(
+                    &style_themed(role, color, theme, &clipped),
+                    color,
+                    theme,
+                ));
+            }
+            let footer_hint = if let Some(wid) = &report.winner_id {
+                format!("Применить победителя: /arena apply {wid} (откат: /undo)")
+            } else {
+                truncate_cols(
+                    &sanitize_terminal_text(&report.arbitration_rationale),
+                    inner_w,
+                )
+            };
+            out.push(card_bottom(&footer_hint, w, color, theme));
+            if density == DensityMode::Comfortable {
+                out.push(String::new());
             }
         }
         TranscriptItem::Notice { text, is_error } => {
@@ -2340,8 +3243,8 @@ fn render_markdown_assistant(
     let mut fence_lang = String::new();
     let mut fence_ln = 0usize;
     let text_w = w.saturating_sub(3).max(12);
-    let box_w = w.saturating_sub(3).max(20);
-    let code_w = w.saturating_sub(11).max(12);
+    let box_w = w.saturating_sub(3);
+    let code_w = w.saturating_sub(11);
 
     let mut lines: Vec<&str> = clean.split('\n').collect();
     if lines.is_empty() {
@@ -2355,10 +3258,11 @@ fn render_markdown_assistant(
                 fence_ln = 0;
                 fence_lang = after.trim().to_ascii_lowercase();
                 let label = if fence_lang.is_empty() {
-                    "код"
+                    tr("code", "код")
                 } else {
                     fence_lang.as_str()
                 };
+                let label = truncate_cols(label, box_w.saturating_sub(6));
                 let head = format!("  ┌─ {label} ");
                 let fill = box_w.saturating_sub(display_width(&head));
                 let bar = truncate_cols(&format!("{head}{}┐", "─".repeat(fill)), w);
@@ -2369,7 +3273,7 @@ fn render_markdown_assistant(
                     out.push(format!(
                         "{}{}{}",
                         style_themed(StyleRole::BorderStrong, color, theme, "  ┌─ "),
-                        style_themed(StyleRole::BrandText, color, theme, label),
+                        style_themed(StyleRole::BrandText, color, theme, &label),
                         style_themed(
                             StyleRole::BorderStrong,
                             color,
@@ -2444,7 +3348,14 @@ fn render_markdown_assistant(
         out.push(style_themed(StyleRole::Brand, color, theme, "  ▍"));
     }
     if let Some((tok, tps, secs)) = metrics {
-        let plain = truncate_cols(&format!("  · {tok} ток. · {tps:.1} ток/с · {secs:.1} с"), w);
+        let plain = truncate_cols(
+            &format!(
+                "  · {tok} {} · {tps:.1} {} · {secs:.1}s",
+                tr("tokens", "ток."),
+                tr("tok/s", "ток/с")
+            ),
+            w,
+        );
         out.push(style_themed(StyleRole::Muted, color, theme, &plain));
     }
 }

@@ -1,5 +1,76 @@
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Счётчики llama-server относятся к одному запросу. Неизвестные значения остаются пустыми.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerTimings {
+    pub prompt_n: Option<u64>,
+    pub cache_n: Option<u64>,
+    pub prompt_ms: Option<u64>,
+    pub draft_n: Option<u64>,
+    pub draft_n_accepted: Option<u64>,
+    pub predicted_n: Option<u64>,
+    pub predicted_ms: Option<u64>,
+}
+
+impl ServerTimings {
+    fn parse(t: &Value) -> Self {
+        let ms = |v: &Value| {
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0 && *n < u64::MAX as f64)
+                .map(|n| n.round() as u64)
+        };
+        Self {
+            prompt_n: t["prompt_n"].as_u64(),
+            cache_n: t["cache_n"].as_u64(),
+            prompt_ms: ms(&t["prompt_ms"]),
+            draft_n: t["draft_n"].as_u64(),
+            draft_n_accepted: t["draft_n_accepted"].as_u64(),
+            predicted_n: t["predicted_n"].as_u64(),
+            predicted_ms: ms(&t["predicted_ms"]),
+        }
+    }
+}
+
+/// Отсчёт от вызова backend.turn до первого содержательного события потока.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirstInference {
+    pub ttft_ms: Option<u64>,
+    pub first_visible_ms: Option<u64>,
+    #[serde(flatten)]
+    pub server: ServerTimings,
+}
+
+impl FirstInference {
+    pub(crate) fn observe(&mut self, ev: &StreamEvent, elapsed_ms: u64) {
+        let visible = match ev {
+            StreamEvent::Text(s) if !s.is_empty() => true,
+            StreamEvent::Reasoning(s) if !s.is_empty() => false,
+            StreamEvent::ToolCallDelta {
+                name,
+                arguments_delta,
+                ..
+            } if name.as_ref().is_some_and(|s| !s.is_empty())
+                || arguments_delta.as_ref().is_some_and(|s| !s.is_empty()) =>
+            {
+                true
+            }
+            StreamEvent::InferenceStats(stats) => {
+                self.server = stats.clone();
+                return;
+            }
+            _ => return,
+        };
+        self.ttft_ms.get_or_insert(elapsed_ms);
+        if visible {
+            self.first_visible_ms.get_or_insert(elapsed_ms);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum StreamEvent {
     Text(String),
@@ -11,6 +82,7 @@ pub enum StreamEvent {
         arguments_delta: Option<String>,
     },
     ToolCallsDone,
+    InferenceStats(ServerTimings),
     Timings {
         tokens: u32,
         tps: f32,
@@ -105,6 +177,10 @@ impl SseDecoder {
                             }
                         }
                         if let Some(t) = v.get("timings") {
+                            let stats = ServerTimings::parse(t);
+                            if stats != ServerTimings::default() {
+                                out.push(StreamEvent::InferenceStats(stats));
+                            }
                             let tps = t["predicted_per_second"].as_f64().unwrap_or(0.0) as f32;
                             let tokens = t["predicted_n"].as_u64().unwrap_or(0) as u32;
                             let ms = t["predicted_ms"].as_f64().unwrap_or(0.0) as f32;
@@ -135,5 +211,63 @@ impl SseDecoder {
             bail!("Поток оборван до [DONE]; ответ неполный");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_inference_distinguishes_reasoning_and_text_without_recording_them() {
+        let mut stats = FirstInference::default();
+        let mut sse = SseDecoder::default();
+        for (elapsed, frame) in [
+            (1, r#"{"choices":[{"delta":{"content":""}}]}"#),
+            (
+                9,
+                r#"{"choices":[{"delta":{"reasoning_content":"private"}}]}"#,
+            ),
+            (17, r#"{"choices":[{"delta":{"content":"visible text"}}]}"#),
+            (19, r#"{"choices":[{"delta":{"content":"more"}}]}"#),
+            (
+                23,
+                r#"{"timings":{"cache_n":22,"prompt_n":3,"prompt_ms":2.55,"predicted_n":7,"predicted_ms":19.1,"draft_n":6,"draft_n_accepted":4}}"#,
+            ),
+        ] {
+            for event in sse.push(format!("data: {frame}\n\n").as_bytes()).unwrap() {
+                stats.observe(&event, elapsed);
+            }
+        }
+        let value = serde_json::to_value(&stats).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ttft_ms":9,"first_visible_ms":17,"cache_n":22,"prompt_n":3,
+                "prompt_ms":3,"predicted_n":7,"predicted_ms":19,"draft_n":6,"draft_n_accepted":4
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<FirstInference>(value).unwrap(),
+            stats
+        );
+    }
+
+    #[test]
+    fn tool_name_counts_as_visible_but_metadata_does_not() {
+        let mut stats = FirstInference::default();
+        let tool = |name| StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("id".into()),
+            name,
+            arguments_delta: None,
+        };
+        stats.observe(&tool(None), 1);
+        stats.observe(&tool(Some("read_file".into())), 15);
+        assert_eq!(
+            (stats.ttft_ms, stats.first_visible_ms),
+            (Some(15), Some(15))
+        );
+        assert_eq!(stats.server.draft_n, None);
     }
 }

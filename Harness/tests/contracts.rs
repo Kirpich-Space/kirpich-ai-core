@@ -245,6 +245,44 @@ fn explicit_invalid_data_dir_never_falls_back() {
         PathBuf::from("/qa")
     );
 }
+
+#[test]
+fn terminal_entrypoints_leave_studio_state_alone() {
+    use std::process::{Command, Stdio};
+
+    for (executable, prefix) in [
+        (env!("CARGO_BIN_EXE_kaic"), &[][..]),
+        (env!("CARGO_BIN_EXE_kaic"), &["tui"][..]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let studio = root.path().join("studio-override");
+        let xdg = root.path().join("xdg");
+        std::fs::create_dir(&studio).unwrap();
+        let studio_state = studio.join("state.json");
+        let original = b"{\"chats\":[]}";
+        std::fs::write(&studio_state, original).unwrap();
+
+        let output = Command::new(executable)
+            .args(prefix)
+            .args(["--workspace", root.path().to_str().unwrap()])
+            .args(["--model", "fixture", "--no-color"])
+            .env("XDG_DATA_HOME", &xdg)
+            .env("KAIC_STUDIO_DATA_DIR", &studio)
+            .env_remove("KAIC_DATA_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(xdg.join("kaic/state.json").is_file());
+        assert_eq!(std::fs::read(&studio_state).unwrap(), original);
+    }
+}
+
 #[test]
 fn fake_video_header_is_not_validated_media() {
     let d = tempfile::tempdir().unwrap();

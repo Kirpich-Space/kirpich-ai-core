@@ -3,14 +3,18 @@ pub mod attachments;
 pub mod catalog;
 pub mod kaic;
 pub mod llama;
+pub mod locale;
 pub mod media;
+pub mod memory;
 pub mod network;
 pub mod platform;
 pub mod process;
+pub mod profiles;
 pub mod sd_cpp;
 pub mod service;
 pub mod sse;
 pub mod storage;
 pub mod tui;
+pub mod video;
 
 pub mod desktop;

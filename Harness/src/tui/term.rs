@@ -123,6 +123,124 @@ pub fn read_stdin_nonblocking(buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalProfile {
+    #[default]
+    Emulator,
+    Console,
+    Dec,
+    Syscons,
+    SysconsMono,
+    Dumb,
+}
+
+impl TerminalProfile {
+    pub fn detect() -> Self {
+        let term = std::env::var("TERM").unwrap_or_default();
+        Self::from_term(&term, native_bsd_console())
+    }
+
+    fn from_term(term: &str, native_console: bool) -> Self {
+        let term = term.to_ascii_lowercase();
+        match term.as_str() {
+            "dumb" => Self::Dumb,
+            "vt100" | "vt100-am" | "vt220" | "vt200" => Self::Dec,
+            "cons25-m" | "ansis-mono" | "ansi80x25-mono" => Self::SysconsMono,
+            "ansis" | "ansi80x25" => Self::Syscons,
+            t if t.starts_with("cons25") => Self::Syscons,
+            "linux" => Self::Console,
+            t if native_console || t.starts_with("wsvt25") => Self::Console,
+            _ => Self::Emulator,
+        }
+    }
+
+    pub fn basic_chrome(self) -> bool {
+        self != Self::Emulator
+    }
+
+    fn bracketed_paste(self) -> bool {
+        self == Self::Emulator
+    }
+
+    fn cursor_visibility(self) -> bool {
+        matches!(self, Self::Emulator | Self::Console)
+    }
+
+    fn del_is_delete(self) -> bool {
+        matches!(self, Self::Syscons | Self::SysconsMono)
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn is_bsd_console_device(os: &str, path: &str) -> bool {
+    if path == "/dev/console" {
+        return true;
+    }
+    let (prefix, one_character) = match os {
+        "freebsd" => ("/dev/ttyv", true),
+        "netbsd" if path == "/dev/constty" => return true,
+        "netbsd" => ("/dev/ttyE", false),
+        "openbsd" => ("/dev/ttyC", false),
+        _ => return false,
+    };
+    path.strip_prefix(prefix).is_some_and(|suffix| {
+        if one_character {
+            suffix.len() == 1
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        } else {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
+}
+
+fn native_bsd_console() -> bool {
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+    {
+        let mut path = [0 as libc::c_char; 256];
+        // ttyname_r fills a NUL-terminated path on success.
+        unsafe {
+            libc::ttyname_r(libc::STDOUT_FILENO, path.as_mut_ptr(), path.len()) == 0
+                && std::ffi::CStr::from_ptr(path.as_ptr())
+                    .to_str()
+                    .is_ok_and(|path| is_bsd_console_device(std::env::consts::OS, path))
+        }
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+    {
+        false
+    }
+}
+
+/// Use glyphs available in the basic console font for interface chrome.
+pub fn console_chrome(line: &str) -> String {
+    line.chars()
+        .map(|ch| match ch {
+            '╭' | '╮' | '╯' | '╰' | '├' | '┤' => '+',
+            '─' | '━' => '-',
+            '│' | '▎' | '▏' => '|',
+            '█' | '▰' => '#',
+            '▱' => '-',
+            '▸' | '▶' | '❯' | '→' | '↵' => '>',
+            '◀' | '←' => '<',
+            '↑' => '^',
+            '↓' => 'v',
+            '★' | '●' | '◆' | '•' => '*',
+            '✓' => '+',
+            '▲' | '✗' => '!',
+            '·' | '…' => '.',
+            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' => '*',
+            ch => ch,
+        })
+        .collect()
+}
+
 /// Режим цветопередачи терминала.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMode {
@@ -132,12 +250,18 @@ pub enum ColorMode {
 }
 
 impl ColorMode {
-    pub fn detect(force_plain: bool) -> Self {
+    pub fn detect(force_plain: bool, profile: TerminalProfile) -> Self {
         if force_plain
             || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
-            || std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"))
+            || matches!(
+                profile,
+                TerminalProfile::Dumb | TerminalProfile::Dec | TerminalProfile::SysconsMono
+            )
         {
             return Self::Plain;
+        }
+        if profile.basic_chrome() {
+            return Self::Ansi16;
         }
         if let Ok(ct) = std::env::var("COLORTERM") {
             let low = ct.to_ascii_lowercase();
@@ -147,9 +271,6 @@ impl ColorMode {
         }
         if let Ok(term) = std::env::var("TERM") {
             let low = term.to_ascii_lowercase();
-            if low == "linux" || low == "vt100" || low == "vt220" {
-                return Self::Ansi16;
-            }
             if low.contains("256color") || low.contains("kitty") || low.contains("alacritty") {
                 return Self::TrueColor;
             }
@@ -415,7 +536,7 @@ pub fn theme_swatch_bar(theme: TuiTheme, mode: ColorMode) -> String {
                 block(t.ink)
             )
         }
-        ColorMode::Ansi16 => "\x1b[37m█\x1b[33m█\x1b[33m█\x1b[97m█\x1b[0m".to_string(),
+        ColorMode::Ansi16 => "\x1b[37m█\x1b[33m█\x1b[33m█\x1b[1;37m█\x1b[0m".to_string(),
         ColorMode::Plain => "[##]".to_string(),
     }
 }
@@ -652,16 +773,19 @@ pub struct RawTerminalGuard {
     #[cfg(unix)]
     orig: Option<libc::termios>,
     active: bool,
+    #[cfg(unix)]
+    profile: TerminalProfile,
 }
 
 impl RawTerminalGuard {
-    pub fn enter() -> io::Result<Self> {
+    pub fn enter(profile: TerminalProfile) -> io::Result<Self> {
         #[cfg(unix)]
         {
             if !is_tty() {
                 return Ok(Self {
                     orig: None,
                     active: false,
+                    profile,
                 });
             }
             install_sigwinch_handler();
@@ -678,18 +802,26 @@ impl RawTerminalGuard {
                 if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let mut out = io::stdout();
-                // Никакого \x1b[?1049h и \x1b[2J: сохраняем нативный scrollback терминала!
-                out.write_all(b"\r\x1b[?2004h\x1b[?25l")?;
-                out.flush()?;
-                Ok(Self {
+                let guard = Self {
                     orig: Some(orig),
                     active: true,
-                })
+                    profile,
+                };
+                let mut out = io::stdout().lock();
+                out.write_all(b"\r")?;
+                if profile.bracketed_paste() {
+                    out.write_all(b"\x1b[?2004h")?;
+                }
+                if profile.cursor_visibility() {
+                    out.write_all(b"\x1b[?25l")?;
+                }
+                out.flush()?;
+                Ok(guard)
             }
         }
         #[cfg(not(unix))]
         {
+            let _ = profile;
             Ok(Self { active: false })
         }
     }
@@ -707,7 +839,13 @@ impl Drop for RawTerminalGuard {
         #[cfg(unix)]
         unsafe {
             let mut out = io::stdout();
-            let _ = out.write_all(b"\r\x1b[0m\x1b[?2004l\x1b[?25h");
+            let _ = out.write_all(b"\r\x1b[0m");
+            if self.profile.bracketed_paste() {
+                let _ = out.write_all(b"\x1b[?2004l");
+            }
+            if self.profile.cursor_visibility() {
+                let _ = out.write_all(b"\x1b[?25h");
+            }
             let _ = out.flush();
             if let Some(ref orig) = self.orig {
                 let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, orig);
@@ -868,8 +1006,7 @@ impl InlineViewport {
 
     /// Обрабатывает изменение размеров окна (`SIGWINCH`), аккуратно очищая старую живую область.
     pub fn on_resize<W: Write>(&mut self, out: &mut W, new_rows: u16) -> io::Result<()> {
-        let max_up = (new_rows as usize).saturating_sub(1);
-        self.live_rows_drawn = self.live_rows_drawn.min(max_up);
+        self.live_rows_drawn = self.live_rows_drawn.min(new_rows as usize);
         let mut buf = String::new();
         if self.live_rows_drawn > 0 {
             self.rewind_and_clear(&mut buf);
@@ -917,12 +1054,20 @@ pub struct InputParser {
     buf: Vec<u8>,
     in_paste: bool,
     paste_buf: Vec<u8>,
+    del_is_delete: bool,
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 impl InputParser {
+    pub fn for_terminal(profile: TerminalProfile) -> Self {
+        Self {
+            del_is_delete: profile.del_is_delete(),
+            ..Self::default()
+        }
+    }
+
     pub fn has_pending_escape(&self) -> bool {
         !self.in_paste && self.buf == [0x1b]
     }
@@ -1035,6 +1180,7 @@ impl InputParser {
                     b'\r' => events.push(KeyEvent::Enter),
                     b'\n' => events.push(KeyEvent::Newline),
                     b'\t' => events.push(KeyEvent::Tab),
+                    0x7f if self.del_is_delete => events.push(KeyEvent::Delete),
                     0x7f | 0x08 => events.push(KeyEvent::Backspace),
                     0x01..=0x1a => {
                         let letter = (b'a' + b - 1) as char;
@@ -1313,6 +1459,10 @@ pub fn wrap_text(s: &str, max_cols: usize) -> Vec<String> {
                     out.push(current[..sp].trim_end().to_string());
                     current = tail;
                     cur_w = display_width(&current);
+                    if cur_w + cw > width {
+                        out.push(std::mem::take(&mut current));
+                        cur_w = 0;
+                    }
                 } else {
                     out.push(std::mem::take(&mut current));
                     cur_w = 0;
@@ -1345,6 +1495,50 @@ pub fn pad_right_cols(s: &str, cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bsd_console_profiles_distinguish_devices_from_pty_sessions() {
+        for (os, devices) in [
+            ("freebsd", &["/dev/ttyv0", "/dev/ttyva"][..]),
+            ("netbsd", &["/dev/ttyE1", "/dev/constty"][..]),
+            ("openbsd", &["/dev/ttyC0"][..]),
+        ] {
+            for path in devices {
+                assert!(is_bsd_console_device(os, path));
+            }
+            for path in ["/dev/pts/0", "/dev/ttyp0", "/dev/tty00"] {
+                assert!(!is_bsd_console_device(os, path));
+            }
+        }
+        assert_eq!(
+            TerminalProfile::from_term("xterm", true),
+            TerminalProfile::Console
+        );
+        assert_eq!(
+            TerminalProfile::from_term("xterm-256color", false),
+            TerminalProfile::Emulator
+        );
+        assert_eq!(
+            TerminalProfile::from_term("cons25l1", false),
+            TerminalProfile::Syscons
+        );
+        assert_eq!(
+            TerminalProfile::from_term("cons25-m", false),
+            TerminalProfile::SysconsMono
+        );
+        assert_eq!(
+            TerminalProfile::from_term("wsvt25m", false),
+            TerminalProfile::Console
+        );
+        assert_eq!(
+            TerminalProfile::from_term("vt220", false),
+            TerminalProfile::Dec
+        );
+        assert_eq!(
+            TerminalProfile::from_term("dumb", true),
+            TerminalProfile::Dumb
+        );
+    }
 
     #[test]
     fn tui_palette_matches_desige_kaic_palette_json_tokens() {

@@ -109,6 +109,25 @@ pub fn extract_fallback_tool_calls(
         return Vec::new();
     }
     let dialect = detect_dialect(model_name);
+    if dialect == ToolDialect::QwenXml {
+        // Only a whole, single Qwen envelope can become a fallback action, never quoted prose.
+        if let Some(inner) = text
+            .trim()
+            .strip_prefix("<tool_call>")
+            .and_then(|s| s.strip_suffix("</tool_call>"))
+        {
+            let inner = inner.trim();
+            if inner.starts_with("<function=") {
+                if inner.contains("<tool_call>") || inner.contains("</tool_call>") {
+                    return Vec::new();
+                }
+                return parse_qwen_xml_envelope(inner, allowed_tools)
+                    .into_iter()
+                    .collect();
+            }
+        }
+    }
+
     let mut out = Vec::new();
 
     // 0. Klinker KTP-1: <|tool_call|>{"call_id":...,"name":...,"arguments":{...}}<|/tool_call|>
@@ -269,6 +288,48 @@ fn extract_ktp1_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall
             }
         }
     }
+}
+
+fn parse_qwen_xml_envelope(inner: &str, allowed: &[&str]) -> Option<ToolCall> {
+    let (name, body) = inner.strip_prefix("<function=")?.split_once('>')?;
+    if !allowed.contains(&name) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut body = body.strip_suffix("</function>")?.trim();
+    let mut args = Map::new();
+    while !body.is_empty() {
+        let (key, tail) = body.strip_prefix("<parameter=")?.split_once('>')?;
+        let (raw, next) = tail.split_once("</parameter>")?;
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || args.contains_key(key)
+        {
+            return None;
+        }
+        let value = raw.strip_prefix('\n').unwrap_or(raw);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        if key == "arguments" {
+            if !args.is_empty() || !next.trim().is_empty() {
+                return None;
+            }
+            let object: Value = serde_json::from_str(value).ok()?;
+            if !object.is_object() {
+                return None;
+            }
+            return Some(ToolCall {
+                id: "qwen_xml_call".into(),
+                name: name.into(),
+                arguments: object.to_string(),
+            });
+        }
+        args.insert(key.into(), Value::String(value.into()));
+        body = next.trim();
+    }
+    Some(ToolCall {
+        id: "qwen_xml_call".into(),
+        name: name.into(),
+        arguments: Value::Object(args).to_string(),
+    })
 }
 
 fn extract_xml_tool_calls(text: &str, allowed_tools: &[&str], out: &mut Vec<ToolCall>) {
@@ -843,7 +904,7 @@ pub fn repair_and_validate_args(
     raw_args: &str,
     tool_defs: &[Value],
 ) -> Result<Value, String> {
-    let parsed = if raw_args.trim().is_empty() {
+    let mut parsed = if raw_args.trim().is_empty() {
         Value::Object(Map::new())
     } else {
         parse_relaxed_json_value(raw_args)?
@@ -893,7 +954,19 @@ pub fn repair_and_validate_args(
             }
         }
     }
-    Ok(Value::Object(obj.clone()))
+    // Small models sometimes put the program in argv as well. This exact
+    // spelling has three operands, while diff -u requires two.
+    if tool_name == "run_check"
+        && parsed["program"] == "diff"
+        && let Some(args) = parsed["args"].as_array_mut()
+        && matches!(args.as_slice(), [dup, flag, left, right]
+            if dup == "diff" && flag == "-u"
+                && [left, right].into_iter().all(|arg| arg.as_str()
+                    .is_some_and(|path| !path.is_empty() && !path.starts_with('-'))))
+    {
+        args.remove(0);
+    }
+    Ok(parsed)
 }
 
 /// Генерирует GBNF-грамматику для llama.cpp, ограничивающую вывод структурированным
@@ -926,6 +999,24 @@ pub fn build_tool_call_gbnf(tool_names: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::agent::tools::tool_definitions;
+
+    #[test]
+    fn run_check_repairs_duplicate_diff_program_without_changing_valid_operands() {
+        let definitions = crate::agent::tool_definitions(false);
+        for (raw, expected) in [
+            (
+                r#"{"program":"diff","args":["diff","-u","expected.txt","answer.txt"]}"#,
+                vec!["-u", "expected.txt", "answer.txt"],
+            ),
+            (
+                r#"{"program":"diff","args":["diff","answer.txt"]}"#,
+                vec!["diff", "answer.txt"],
+            ),
+        ] {
+            let args = repair_and_validate_args("run_check", raw, &definitions).unwrap();
+            assert_eq!(args["args"], serde_json::json!(expected));
+        }
+    }
 
     #[test]
     fn extracts_qwen_hermes_llama_mistral_and_ignores_plain_prose() {

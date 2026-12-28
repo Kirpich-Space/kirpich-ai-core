@@ -180,6 +180,9 @@ pub struct Chat {
     #[serde(default)]
     pub custom_title: bool,
     pub messages: Vec<Message>,
+    /// Number of early dialogue messages folded out of the model prompt by /compact.
+    #[serde(default, skip_serializing_if = "crate::storage::is_zero")]
+    pub context_archived: usize,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -207,6 +210,7 @@ impl Chat {
             title: "Новый разговор".into(),
             custom_title: false,
             messages: vec![],
+            context_archived: 0,
             status: String::new(),
             model: String::new(),
             kaic_task: None,
@@ -214,6 +218,9 @@ impl Chat {
             kaic_endpoint: None,
         }
     }
+}
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 impl Default for Chat {
     fn default() -> Self {
@@ -279,10 +286,20 @@ pub fn resolve_data_dir(
     xdg: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Result<PathBuf> {
+    resolve_app_data_dir("kaic-studio", "KAIC_STUDIO_DATA_DIR", explicit, xdg, home)
+}
+
+fn resolve_app_data_dir(
+    app: &str,
+    env_var: &str,
+    explicit: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
     if let Some(p) = explicit {
         if !p.is_absolute() {
             bail!(
-                "KAIC_STUDIO_DATA_DIR должен быть абсолютным путём; автоматического перехода к другим данным нет"
+                "{env_var} должен быть абсолютным путём; автоматического перехода к другим данным нет"
             );
         }
         return Ok(p);
@@ -291,16 +308,25 @@ pub fn resolve_data_dir(
         if !p.is_absolute() {
             bail!("XDG_DATA_HOME должен быть абсолютным путём; резервный каталог не используется");
         }
-        return Ok(p.join("kaic-studio"));
+        return Ok(p.join(app));
     }
     let home = home
         .filter(|p| p.is_absolute())
         .context("Не найден абсолютный каталог пользователя")?;
-    Ok(home.join(".local/share/kaic-studio"))
+    Ok(home.join(".local/share").join(app))
 }
 pub fn data_dir() -> Result<PathBuf> {
     resolve_data_dir(
         std::env::var_os("KAIC_STUDIO_DATA_DIR").map(PathBuf::from),
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+pub fn kaic_data_dir() -> Result<PathBuf> {
+    resolve_app_data_dir(
+        "kaic",
+        "KAIC_DATA_DIR",
+        std::env::var_os("KAIC_DATA_DIR").map(PathBuf::from),
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
     )

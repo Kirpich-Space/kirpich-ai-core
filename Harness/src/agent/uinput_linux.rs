@@ -62,7 +62,10 @@ mod imp {
 
     const REL_X: u16 = 0x00;
     const REL_Y: u16 = 0x01;
+    const REL_HWHEEL: u16 = 0x06;
     const REL_WHEEL: u16 = 0x08;
+    const REL_WHEEL_HI_RES: u16 = 0x0b;
+    const REL_HWHEEL_HI_RES: u16 = 0x0c;
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
     const INPUT_PROP_DIRECT: libc::c_int = 0x01;
@@ -215,7 +218,14 @@ mod imp {
                 ioctl_int(fd, UI_SET_EVBIT, EV_KEY as libc::c_int)?;
                 ioctl_int(fd, UI_SET_EVBIT, EV_REL as libc::c_int)?;
 
-                for rel in [REL_X, REL_Y, REL_WHEEL] {
+                for rel in [
+                    REL_X,
+                    REL_Y,
+                    REL_HWHEEL,
+                    REL_WHEEL,
+                    REL_WHEEL_HI_RES,
+                    REL_HWHEEL_HI_RES,
+                ] {
                     ioctl_int(fd, UI_SET_RELBIT, rel as libc::c_int)?;
                 }
 
@@ -250,7 +260,7 @@ mod imp {
                         .context("ioctl(UI_DEV_CREATE) для /dev/uinput завершился ошибкой");
                 }
                 // Даём udev/libinput/Wayland-композитору время зарегистрировать новое устройство.
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(60));
                 Ok(())
             })();
 
@@ -333,8 +343,26 @@ mod imp {
         }
 
         pub fn scroll(&self, delta: i32) -> Result<()> {
-            self.emit(EV_REL, REL_WHEEL, delta)?;
-            self.sync()?;
+            self.scroll_xy(delta, 0)
+        }
+
+        pub fn scroll_xy(&self, delta_y: i32, delta_x: i32) -> Result<()> {
+            let steps_y = delta_y.abs().min(50);
+            let sign_y = delta_y.signum();
+            for _ in 0..steps_y {
+                self.emit(EV_REL, REL_WHEEL, sign_y)?;
+                self.emit(EV_REL, REL_WHEEL_HI_RES, sign_y * 120)?;
+                self.sync()?;
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            let steps_x = delta_x.abs().min(50);
+            let sign_x = delta_x.signum();
+            for _ in 0..steps_x {
+                self.emit(EV_REL, REL_HWHEEL, sign_x)?;
+                self.emit(EV_REL, REL_HWHEEL_HI_RES, sign_x * 120)?;
+                self.sync()?;
+                std::thread::sleep(Duration::from_millis(6));
+            }
             Ok(())
         }
 
@@ -585,18 +613,35 @@ mod imp {
         }
 
         pub fn move_to(&self, x: i32, y: i32) -> Result<()> {
+            self.move_to_cancelable(x, y, || false)
+        }
+
+        pub fn move_to_cancelable(
+            &self,
+            x: i32,
+            y: i32,
+            is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
             let tx = x.clamp(0, self.width - 1);
             let ty = y.clamp(0, self.height - 1);
             if let Some((sx, sy)) = self.last_pos.get() {
-                let steps = ((tx - sx).abs().max((ty - sy).abs()) / 60).clamp(2, 10);
+                let dist = (tx - sx).abs().max((ty - sy).abs());
+                let steps = (dist / 45).clamp(4, 16);
                 for i in 1..=steps {
-                    let cx = sx + ((tx - sx) * i) / steps;
-                    let cy = sy + ((ty - sy) * i) / steps;
-                    self.emit(EV_ABS, ABS_X, cx)?;
-                    self.emit(EV_ABS, ABS_Y, cy)?;
+                    if is_cancelled() {
+                        bail!("Движение курсора прервано пользователем (Esc)");
+                    }
+                    let t = (i as f32) / (steps as f32);
+                    // Quadratic ease-out for human-like snappy landing
+                    let u = 1.0 - (1.0 - t) * (1.0 - t);
+                    let cx = (sx as f32 + ((tx - sx) as f32) * u).round() as i32;
+                    let cy = (sy as f32 + ((ty - sy) as f32) * u).round() as i32;
+                    self.emit(EV_ABS, ABS_X, cx.clamp(0, self.width - 1))?;
+                    self.emit(EV_ABS, ABS_Y, cy.clamp(0, self.height - 1))?;
                     self.emit(EV_SYN, SYN_REPORT, 0)?;
+                    self.last_pos.set(Some((cx, cy)));
                     if i < steps {
-                        std::thread::sleep(Duration::from_millis(3));
+                        std::thread::sleep(Duration::from_millis(2));
                     }
                 }
             } else {
@@ -608,9 +653,13 @@ mod imp {
             Ok(())
         }
 
-        pub fn click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
-            self.move_to(x, y)?;
-            std::thread::sleep(Duration::from_millis(12));
+        pub fn hover_at(&self, x: i32, y: i32, is_cancelled: impl Fn() -> bool) -> Result<()> {
+            self.move_to_cancelable(x, y, &is_cancelled)?;
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(())
+        }
+
+        fn emit_button_tap(&self, button: MouseButton) -> Result<()> {
             let code = match button {
                 MouseButton::Left => BTN_LEFT,
                 MouseButton::Right => BTN_RIGHT,
@@ -621,6 +670,109 @@ mod imp {
             std::thread::sleep(Duration::from_millis(10));
             self.emit(EV_KEY, code, 0)?;
             self.emit(EV_SYN, SYN_REPORT, 0)?;
+            Ok(())
+        }
+
+        pub fn click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+            self.move_to_cancelable(x, y, || false)?;
+            std::thread::sleep(Duration::from_millis(12));
+            self.emit_button_tap(button)
+        }
+
+        pub fn double_click_at(
+            &self,
+            x: i32,
+            y: i32,
+            button: MouseButton,
+            is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            self.move_to_cancelable(x, y, &is_cancelled)?;
+            std::thread::sleep(Duration::from_millis(12));
+            self.emit_button_tap(button)?;
+            std::thread::sleep(Duration::from_millis(45));
+            if is_cancelled() {
+                bail!("Двойной клик прерван пользователем (Esc)");
+            }
+            self.emit_button_tap(button)
+        }
+
+        pub fn triple_click_at(
+            &self,
+            x: i32,
+            y: i32,
+            button: MouseButton,
+            is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            self.move_to_cancelable(x, y, &is_cancelled)?;
+            std::thread::sleep(Duration::from_millis(12));
+            for i in 0..3 {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(45));
+                    if is_cancelled() {
+                        bail!("Тройной клик прерван пользователем (Esc)");
+                    }
+                }
+                self.emit_button_tap(button)?;
+            }
+            Ok(())
+        }
+
+        pub fn drag_drop(
+            &self,
+            x: i32,
+            y: i32,
+            to_x: i32,
+            to_y: i32,
+            button: MouseButton,
+            is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            let code = match button {
+                MouseButton::Left => BTN_LEFT,
+                MouseButton::Right => BTN_RIGHT,
+                MouseButton::Middle => BTN_MIDDLE,
+            };
+            let sx = x.clamp(0, self.width - 1);
+            let sy = y.clamp(0, self.height - 1);
+            let tx = to_x.clamp(0, self.width - 1);
+            let ty = to_y.clamp(0, self.height - 1);
+            self.move_to_cancelable(sx, sy, &is_cancelled)?;
+            self.emit(EV_KEY, code, 1)?;
+            self.emit(EV_SYN, SYN_REPORT, 0)?;
+
+            let glide_res = (|| -> Result<()> {
+                std::thread::sleep(Duration::from_millis(30));
+                let dist = (tx - sx).abs().max((ty - sy).abs());
+                let steps = (dist / 35).clamp(10, 28);
+                for i in 1..=steps {
+                    if is_cancelled() {
+                        bail!("Перетаскивание прервано пользователем (Esc)");
+                    }
+                    let t = (i as f32) / (steps as f32);
+                    // Smoothstep ease-in-out
+                    let u = t * t * (3.0 - 2.0 * t);
+                    let cx = (sx as f32 + ((tx - sx) as f32) * u).round() as i32;
+                    let cy = (sy as f32 + ((ty - sy) as f32) * u).round() as i32;
+                    self.emit(EV_ABS, ABS_X, cx.clamp(0, self.width - 1))?;
+                    self.emit(EV_ABS, ABS_Y, cy.clamp(0, self.height - 1))?;
+                    self.emit(EV_SYN, SYN_REPORT, 0)?;
+                    self.last_pos.set(Some((cx, cy)));
+                    if i < steps {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(())
+            })();
+
+            // Всегда отпускаем кнопку, даже при отмене или ошибке.
+            let release_res = (|| -> Result<()> {
+                self.emit(EV_KEY, code, 0)?;
+                self.emit(EV_SYN, SYN_REPORT, 0)?;
+                Ok(())
+            })();
+            glide_res?;
+            release_res?;
+            self.last_pos.set(Some((tx, ty)));
             Ok(())
         }
     }
@@ -981,6 +1133,9 @@ mod imp {
         pub fn scroll(&self, _delta: i32) -> Result<()> {
             bail!("Не поддерживается на этой ОС")
         }
+        pub fn scroll_xy(&self, _delta_y: i32, _delta_x: i32) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
         pub fn type_text(&self, _text: &str, _is_cancelled: impl Fn() -> bool) -> Result<usize> {
             bail!("Не поддерживается на этой ОС")
         }
@@ -998,7 +1153,47 @@ mod imp {
         pub fn move_to(&self, _x: i32, _y: i32) -> Result<()> {
             bail!("Не поддерживается на этой ОС")
         }
+        pub fn move_to_cancelable(
+            &self,
+            _x: i32,
+            _y: i32,
+            _is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
+        pub fn hover_at(&self, _x: i32, _y: i32, _is_cancelled: impl Fn() -> bool) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
         pub fn click_at(&self, _x: i32, _y: i32, _button: MouseButton) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
+        pub fn double_click_at(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: MouseButton,
+            _is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
+        pub fn triple_click_at(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: MouseButton,
+            _is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
+            bail!("Не поддерживается на этой ОС")
+        }
+        pub fn drag_drop(
+            &self,
+            _x: i32,
+            _y: i32,
+            _to_x: i32,
+            _to_y: i32,
+            _button: MouseButton,
+            _is_cancelled: impl Fn() -> bool,
+        ) -> Result<()> {
             bail!("Не поддерживается на этой ОС")
         }
     }
@@ -1006,14 +1201,28 @@ mod imp {
 
 pub use imp::{LinuxAbsPointer, LinuxUinputDevice};
 
+const MAX_RETAINED_SCREENSHOTS: usize = 4;
+
 /// Пул клонированных виртуальных курсоров и клавиатур (`/dev/uinput`) для агентных мест (`seat-1..4`),
-/// включая абсолютный указатель (`move_to`/`click_at`) и автоматическую очистку временных скриншотов.
+/// включая абсолютный указатель (`move_to`/`click_at`), снимок UI-таргетов с проверкой устаревания,
+/// адаптивный кэш скриншотов, трекер циклов/восстановления и автоматическую очистку временных файлов.
 #[derive(Default)]
 pub struct LinuxSeatPool {
     devices: std::collections::BTreeMap<String, LinuxUinputDevice>,
     abs_pointer: Option<LinuxAbsPointer>,
     screenshots: Vec<std::path::PathBuf>,
     pending_screenshot: Option<std::path::PathBuf>,
+    last_targets: Vec<super::dynamic_desktop::UiTarget>,
+    target_snapshot: Option<super::dynamic_desktop::UiTargetSnapshot>,
+    target_generation: u64,
+    last_pointer_pos: Option<(i32, i32)>,
+    last_frame_thumb: Option<Vec<u8>>,
+    last_capture_at: Option<std::time::Instant>,
+    last_capture_region: Option<[u32; 4]>,
+    last_capture_path: Option<std::path::PathBuf>,
+    last_capture_summary: Option<String>,
+    last_capture_w_h: Option<(u32, u32)>,
+    loop_tracker: super::dynamic_desktop::DesktopLoopTracker,
 }
 
 impl LinuxSeatPool {
@@ -1045,13 +1254,141 @@ impl LinuxSeatPool {
         Ok(self.abs_pointer.as_ref().expect("just created"))
     }
 
+    pub fn scroll_at(
+        &mut self,
+        seat_id: &str,
+        x: i32,
+        y: i32,
+        delta_y: i32,
+        delta_x: i32,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let abs = self.get_or_create_abs()?;
+        abs.move_to_cancelable(x, y, is_cancelled)?;
+        self.last_pointer_pos = Some((x, y));
+        std::thread::sleep(Duration::from_millis(15));
+        let dev = self.get_or_clone(seat_id)?;
+        dev.scroll_xy(delta_y, delta_x)
+    }
+
     pub fn register_screenshot(&mut self, path: std::path::PathBuf) {
         self.pending_screenshot = Some(path.clone());
         self.screenshots.push(path);
+        while self.screenshots.len() > MAX_RETAINED_SCREENSHOTS {
+            let old = self.screenshots.remove(0);
+            if self.last_capture_path.as_ref() != Some(&old) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+
+    pub fn record_capture_cache(
+        &mut self,
+        region: Option<[u32; 4]>,
+        path: std::path::PathBuf,
+        summary: String,
+        w_h: (u32, u32),
+    ) {
+        self.last_capture_at = Some(std::time::Instant::now());
+        self.last_capture_region = region;
+        self.last_capture_path = Some(path);
+        self.last_capture_summary = Some(summary);
+        self.last_capture_w_h = Some(w_h);
+    }
+
+    pub fn try_reuse_capture_cache(
+        &self,
+        region: Option<[u32; 4]>,
+        max_age: Duration,
+    ) -> Option<(std::path::PathBuf, String, (u32, u32))> {
+        let at = self.last_capture_at?;
+        if at.elapsed() > max_age || self.last_capture_region != region {
+            return None;
+        }
+        let path = self.last_capture_path.clone()?;
+        if !path.is_file() {
+            return None;
+        }
+        Some((
+            path,
+            self.last_capture_summary.clone()?,
+            self.last_capture_w_h?,
+        ))
     }
 
     pub fn take_pending_screenshot(&mut self) -> Option<std::path::PathBuf> {
         self.pending_screenshot.take()
+    }
+
+    pub fn set_last_targets(&mut self, targets: Vec<super::dynamic_desktop::UiTarget>) {
+        self.target_generation = self.target_generation.saturating_add(1);
+        self.last_targets = targets.clone();
+        let focused_window = super::dynamic_desktop::query_compositor_windows_structured()
+            .into_iter()
+            .find(|w| w.is_focused);
+        self.target_snapshot = Some(super::dynamic_desktop::UiTargetSnapshot {
+            targets,
+            captured_at: std::time::Instant::now(),
+            focused_window_id: focused_window.as_ref().map(|w| w.id.clone()),
+            focused_window_size: focused_window
+                .as_ref()
+                .and_then(|w| Some((w.width?, w.height?))),
+            frame_thumb: self.last_frame_thumb.clone().unwrap_or_default(),
+            generation: self.target_generation,
+        });
+    }
+
+    pub fn set_last_targets_with_context(
+        &mut self,
+        targets: Vec<super::dynamic_desktop::UiTarget>,
+        focused_window_id: Option<String>,
+        focused_window_size: Option<(u32, u32)>,
+        frame_thumb: Vec<u8>,
+    ) {
+        self.target_generation = self.target_generation.saturating_add(1);
+        self.last_targets = targets.clone();
+        self.target_snapshot = Some(super::dynamic_desktop::UiTargetSnapshot {
+            targets,
+            captured_at: std::time::Instant::now(),
+            focused_window_id,
+            focused_window_size,
+            frame_thumb,
+            generation: self.target_generation,
+        });
+    }
+
+    pub fn target_snapshot(&self) -> Option<&super::dynamic_desktop::UiTargetSnapshot> {
+        self.target_snapshot.as_ref()
+    }
+
+    pub fn last_targets(&self) -> &[super::dynamic_desktop::UiTarget] {
+        &self.last_targets
+    }
+
+    pub fn loop_tracker(&self) -> &super::dynamic_desktop::DesktopLoopTracker {
+        &self.loop_tracker
+    }
+
+    pub fn loop_tracker_mut(&mut self) -> &mut super::dynamic_desktop::DesktopLoopTracker {
+        &mut self.loop_tracker
+    }
+
+    pub fn set_last_pointer_pos(&mut self, pos: (i32, i32)) {
+        self.last_pointer_pos = Some(pos);
+    }
+
+    pub fn last_pointer_pos(&self) -> Option<(i32, i32)> {
+        self.last_pointer_pos
+    }
+
+    pub fn update_frame_thumb(&mut self, thumb: Vec<u8>) {
+        if !thumb.is_empty() {
+            self.last_frame_thumb = Some(thumb);
+        }
+    }
+
+    pub fn last_frame_thumb(&self) -> Option<&[u8]> {
+        self.last_frame_thumb.as_deref()
     }
 
     pub fn active_seats(&self) -> Vec<String> {
@@ -1062,10 +1399,102 @@ impl LinuxSeatPool {
         self.devices.clear();
         self.abs_pointer = None;
         self.pending_screenshot = None;
+        self.last_targets.clear();
+        self.target_snapshot = None;
+        self.last_pointer_pos = None;
+        self.last_frame_thumb = None;
+        self.last_capture_at = None;
+        self.last_capture_region = None;
+        self.last_capture_summary = None;
+        self.last_capture_w_h = None;
+        if let Some(p) = self.last_capture_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        self.loop_tracker = super::dynamic_desktop::DesktopLoopTracker::default();
         for p in self.screenshots.drain(..) {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Читает системный буфер обмена (Wayland `wl-paste`, фолбэк X11 `xclip`).
+pub fn clipboard_read(cancel: &crate::network::Cancel) -> Result<String> {
+    use std::process::Command;
+    let try_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if try_wayland {
+        let mut cmd = Command::new("wl-paste");
+        cmd.arg("--no-newline");
+        if let Ok((status, out)) =
+            crate::process::capture_interruptible(cmd, Duration::from_secs(3), 256 * 1024, || {
+                cancel.is_cancelled()
+            })
+            && status.success()
+        {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    let mut cmd = Command::new("xclip");
+    cmd.args(["-o", "-selection", "clipboard"]);
+    let (status, out) =
+        crate::process::capture_interruptible(cmd, Duration::from_secs(3), 256 * 1024, || {
+            cancel.is_cancelled()
+        })
+        .context("Не удалось прочитать буфер обмена (требуется `wl-paste` или `xclip`)")?;
+    if !status.success() {
+        bail!(
+            "Ошибка чтения буфера обмена (код {})",
+            status.code().unwrap_or(-1)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Записывает текст в системный буфер обмена (Wayland `wl-copy`, фолбэк X11 `xclip`).
+pub fn clipboard_write(text: &str, cancel: &crate::network::Cancel) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if cancel.is_cancelled() {
+        bail!("Операция с буфером обмена отменена");
+    }
+    let write_with = |bin: &str, args: &[&str]| -> Result<()> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Не удалось запустить `{bin}`"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Операция с буфером обмена отменена");
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                bail!("`{bin}` завершился с ошибкой ({status})");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Таймаут записи буфера обмена через `{bin}`");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && write_with("wl-copy", &[]).is_ok()
+    {
+        return Ok(());
+    }
+    write_with("xclip", &["-i", "-selection", "clipboard"])
+        .context("Не удалось записать буфер обмена (требуется `wl-copy` или `xclip`)")
 }
 
 impl Drop for LinuxSeatPool {

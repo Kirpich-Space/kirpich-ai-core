@@ -24,7 +24,7 @@ Instead of emitting static one-shot plans, KAIC iterates inside your workspace â
   <img alt="KAIC Native Rust Architecture" src="Desige/kaic-architecture.svg" width="960">
 </p>
 
-> **Pure Rust Migration Complete.** Electron, React, TypeScript, JavaScript, Node.js, and WebView wrappers have been eliminated from the active repository. Use `kaic` for the terminal harness and `kaic run --ndjson` for automation.
+Run `kaic` for the terminal harness and `kaic run --ndjson` for automation. The [terminal guide](Harness/README.md) covers model APIs, localization, memory, Telegram schedules and video rendering.
 
 **Target OS scope: Linux and FreeBSD.** Verified on **Linux x86_64** (POSIX terminal, kernel `openat(O_NOFOLLOW)`, `prctl`, `/proc/net/tcp`). **FreeBSD** adapters (`procctl`, `sockstat`, POSIX `termios`) are implemented in [`Harness/src/platform.rs`](Harness/src/platform.rs) but **not yet runtime-tested** on a live FreeBSD host.
 
@@ -34,25 +34,15 @@ Instead of emitting static one-shot plans, KAIC iterates inside your workspace â
 
 Built natively on POSIX `termios` + `libc::poll` + `SIGWINCH` with zero external TUI dependencies (`TrueColor`, `ANSI-16`, and `NO_COLOR`/`--no-color` plain mode):
 
-- **Minimalist workspace layout**: compact Kich welcome banner, single-line header (`provider`, `origin`, `model`, `ctx%`, policies, `[DYN:OFF]`), scrollable transcript, multiline composer (`Ctrl+J` / `Shift+Enter` / `Alt+Enter` + bracketed paste).
+- **Minimalist workspace layout**: compact KAIC banner, model and context indicator, and policy controls, scrollable transcript, multiline composer (`Ctrl+J` / `Shift+Enter` / `Alt+Enter` + bracketed paste).
 - **Real-time workflow UX**: live streaming text deltas, native syntax highlighting in code blocks (`rust`, `python`, `c`/`cpp`, `sh`, `json`, `asm`), collapsible tool execution cards (`Ctrl+O` / `Ctrl+T` / `/toggle`), inline colorized unified diffs, and subtask status.
 - **Reliability & safety**: slash-command autocomplete (`Tab` / `Up` / `Down`), persistent command history (`tui-history.json`) and terminal sessions (`state.json`), modal HITL approval bar (`[y]` approve once / `[n]` deny / `[Esc]` cancel; bare `Enter` never approves), ANSI escape stripping on untrusted outputs, and instant `Esc` cancellation.
 
 ---
 
-## Unified Provider Architecture (`[KAIC native]` vs `[External CLI]`)
+## Model Providers
 
-KAIC clearly separates providers driven by **KAIC's native tool/policy/approval loop** from **externally managed authenticated CLI sessions**:
-
-| Provider | Execution Origin | Protocol / Transport | Status (CPU-verified) |
-|---|---|---|---|
-| `local` (`LocalLlama`) | `KAIC native` agent loop | Managed loopback `llama-server` + SSE + Jinja/fallback tool parser + optional GBNF grammar | Build & mock HTTP tested; live GPU run pending free VRAM |
-| `ollama` (`OllamaLocal`) | `KAIC native` agent loop | Loopback `/api/chat` NDJSON + `/api/tags` (never routes to cloud) | Build & mock loopback HTTP tested |
-| `openai` (`OpenAiCompat`) | `KAIC native` agent loop | OpenAI `/v1/chat/completions` SSE (loopback HTTP allowed; remote requires HTTPS + explicit consent) | Build & mock loopback HTTP tested |
-| `anthropic` (`AnthropicApi`) | `KAIC native` agent loop | Anthropic `/v1/messages` SSE (`tool_use` + byte-safe UTF-8 streaming; requires API key env + consent) | Build & mock loopback HTTP tested |
-| `codex` (`CodexCli`) | `External CLI` | Official `codex exec --json --sandbox ... --ephemeral` (no credential scraping) | Build & live read-only tested; mock-tested |
-| `claude` (`ClaudeCli`) | `External CLI` | Official `claude -p --output-format stream-json --permission-mode <plan\|acceptEdits>` (`--restricted` in read-only) | Build & mock CLI script tested |
-| `agy` (`AgyCli`) | `External CLI` | Official `agy --print --output-format stream-json --sandbox --mode <plan\|accept-edits>` | Build & mock CLI script tested |
+Terminal KAIC runs its own agent loop, tools, file policies and approvals. Choose a local GGUF, loopback Ollama, an OpenAI-compatible endpoint, or Anthropic Messages. The provider handles inference. Included API presets cover OpenAI, Anthropic, Google Gemini, OpenRouter and other compatible services.
 
 API keys come from the environment or the TUI data directory's private `.env`. Provider keys are sent only to the matching scheme, host, and port. To authenticate to a custom endpoint, set `KAIC_OPENAI_API_ENDPOINT` with `KAIC_OPENAI_API_KEY`, or `KAIC_ANTHROPIC_API_ENDPOINT` with `KAIC_ANTHROPIC_API_KEY`.
 

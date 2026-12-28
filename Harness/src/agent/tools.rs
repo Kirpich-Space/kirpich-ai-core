@@ -1,15 +1,25 @@
 //! Реальные инструменты рабочего каталога (read/list/search/write/edit/apply_patch/run_check/skills).
 use super::asm_accel;
-use super::policy::{WorkspaceGuard, display_relative, is_sensitive_path};
+use super::lsp::{self, LspAction, LspQueryRequest};
+use super::policy::{
+    ExecPolicy, IsolationLevel, SandboxMode, WorkspaceGuard, display_relative, is_sensitive_path,
+};
+use super::repo_index::{self, SymbolKind};
+use super::sandbox::{
+    PreparedLandlockRules, SandboxBackendKind, probe_sandbox, resolve_sandbox_for_command,
+    wrap_with_bwrap,
+};
 use super::subagents::{is_path_owned, normalize_rel};
 use crate::network::Cancel;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
+    os::fd::AsRawFd,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -72,15 +82,132 @@ pub fn tool_definitions_with_options(
             "type": "function",
             "function": {
                 "name": "search_text",
-                "description": "Найти подстроку в текстовых файлах внутри workspace.",
+                "description": "Поиск подстроки в файлах workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Искомая подстрока" },
-                        "path": { "type": "string", "description": "Относительный подкаталог (по умолчанию '.')" },
-                        "max_matches": { "type": "integer", "description": "Максимум совпадений (по умолчанию 40, макс 100)" }
+                        "query": { "type": "string", "description": "Подстрока" },
+                        "path": { "type": "string", "description": "Каталог (по умолч. '.')" },
+                        "include": { "type": "string", "description": "Glob-фильтр (напр. '**/*.rs')" },
+                        "case_insensitive": { "type": "boolean" },
+                        "context_lines": { "type": "integer" },
+                        "offset": { "type": "integer" },
+                        "max_matches": { "type": "integer" }
                     },
                     "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "glob_files",
+                "description": "Поиск файлов по glob-шаблону ('**/*.rs').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "find_symbols",
+                "description": "Поиск символов (fn/struct/class/trait/mod) по индексу репозитория.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "path": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git_inspect",
+                "description": "Read-only git-инспекция (status, diff, log, show, blame).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["status", "diff", "log", "show", "blame"] },
+                        "path": { "type": "string" },
+                        "rev": { "type": "string" },
+                        "max_lines": { "type": "integer" },
+                        "offset": { "type": "integer" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "lsp_query",
+                "description": "LSP: diagnostics, definition, references, hover.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["diagnostics", "definition", "references", "hover"] },
+                        "path": { "type": "string" },
+                        "line": { "type": "integer" },
+                        "character": { "type": "integer" },
+                        "max_results": { "type": "integer" }
+                    },
+                    "required": ["action", "path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "project_context",
+                "description": "Query Project Intelligence (summary, retrieve, impact, record_decision).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["summary", "retrieve", "impact", "record_decision"] },
+                        "query": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" } },
+                        "kind": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_plan",
+                "description": "Обновить план шагов задачи.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string" },
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "blocked"] },
+                                    "notes": { "type": "string" }
+                                },
+                                "required": ["id", "title", "status"]
+                            }
+                        }
+                    },
+                    "required": ["goal", "steps"]
                 }
             }
         }),
@@ -109,7 +236,7 @@ pub fn tool_definitions_with_options(
                     "properties": {
                         "path": { "type": "string", "description": "Относительный путь файла внутри workspace" },
                         "old_text": { "type": "string", "description": "Точный фрагмент для замены" },
-                        "new_text": { "type": "string", "description": "Новый текст замены" }
+                        "new_text": { "type": "string", "description": "Новый текст замены. Пустая строка удаляет фрагмент old_text." }
                     },
                     "required": ["path", "old_text", "new_text"]
                 }
@@ -166,7 +293,7 @@ pub fn tool_definitions_with_options(
                         "args": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Список аргументов программы"
+                            "description": "Аргументы без имени программы. Для diff -u a.txt b.txt: [\"-u\", \"a.txt\", \"b.txt\"]"
                         }
                     },
                     "required": ["program", "args"]
@@ -191,6 +318,12 @@ pub fn tool_definitions_with_options(
                                 "properties": {
                                     "title": { "type": "string" },
                                     "instructions": { "type": "string" },
+                                    "role": { "type": "string", "description": "coordinator|researcher|architect|implementer|reviewer|tester|verifier|custom" },
+                                    "depends_on": {
+                                        "type": "array",
+                                        "items": { "type": "string" },
+                                        "description": "Названия или 1-based индексы зависимых подзадач"
+                                    },
                                     "policy": { "type": "string", "enum": ["read_only", "approval_required", "workspace_write", "full_access"] },
                                     "owned_paths": {
                                         "type": "array",
@@ -207,21 +340,32 @@ pub fn tool_definitions_with_options(
         }));
     }
     if dynamic_interaction_enabled {
-        defs.push(json!({
+        let mut os_def = json!({
             "type": "function",
             "function": {
                 "name": "os_input",
-                "description": "Нативное зрение (screenshot) и управление окнами, мышью (move_to, click_at, move_rel, click, scroll) и клавиатурой (type_text ЙЦУКЕН/QWERTY, key_combo) Linux/Artix (/dev/uinput + grim + niri). Используй screenshot чтобы видеть экран и точные координаты (x, y), затем move_to/click_at и type_text!",
+                "description": "KAIC Dynamic Mode 2.0 (уровень Skydive): нативное зрение (observe/screenshot с AT-SPI2 Set-of-Mark [1]..[N], diff и перекрестием курсора), точная мышь (click_target, move_to, click_at, double_click_at, triple_click_at, hover_at, drag_drop, scroll_at), клавиатура (/dev/uinput ЙЦУКЕН/QWERTY), буфер обмена, wait_screen_change, dry_run и сохраняемые сценарии.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["screenshot", "move_to", "click_at", "batch", "launch_app", "sleep", "clone_seat", "list_windows", "focus_window", "move_rel", "click", "scroll", "type_text", "key_combo"],
-                            "description": "Действие: screenshot (сделать скриншот экрана для зрения модели), move_to (x, y в пикселях), click_at (x, y, button), batch (массив steps за один шаг), launch_app (program, args, wait_title), sleep (ms), clone_seat (seat_id), list_windows, focus_window (window_id), move_rel (dx, dy), click (button), scroll (delta), type_text (живая печать с клавиатуры), key_combo (keys)"
+                            "enum": ["observe", "screenshot", "ui_tree", "click_target", "move_to", "click_at", "double_click_at", "triple_click_at", "hover_at", "drag_drop", "scroll_at", "wait_screen_change", "clipboard_read", "clipboard_write", "paste_text", "save_workflow", "run_workflow", "list_workflows", "batch", "launch_app", "sleep", "clone_seat", "list_windows", "focus_window", "move_rel", "click", "scroll", "type_text", "key_combo"],
+                            "description": "Действие: observe (быстрый PPM-скриншот + окна + AT-SPI2 [1]..[N] + diff), ui_tree, click_target (target_id|query), move_to/click_at/double_click_at/triple_click_at/hover_at (x,y), drag_drop (x,y,to_x,to_y), scroll_at (x,y,delta,dx), wait_screen_change (wait_ms, threshold_pct), clipboard_read/clipboard_write/paste_text, save_workflow/run_workflow/list_workflows, batch, launch_app, sleep, clone_seat, list_windows, focus_window, move_rel, click, scroll, type_text, key_combo"
                         },
-                        "x": { "type": "integer", "description": "Абсолютная X-координата на экране в пикселях (для move_to / click_at)" },
-                        "y": { "type": "integer", "description": "Абсолютная Y-координата на экране в пикселях (для move_to / click_at)" },
+                        "x": { "type": "integer", "description": "Абсолютная X-координата на экране в пикселях" },
+                        "y": { "type": "integer", "description": "Абсолютная Y-координата на экране в пикселях" },
+                        "to_x": { "type": "integer", "description": "Конечная X-координата для drag_drop" },
+                        "to_y": { "type": "integer", "description": "Конечная Y-координата для drag_drop" },
+                        "target_id": { "type": "integer", "description": "Номер UI-элемента [1]..[N] из observe/ui_tree для click_target" },
+                        "query": { "type": "string", "description": "Текст/имя UI-элемента для click_target (если не задан target_id)" },
+                        "ui_targets": { "type": "boolean", "description": "Включать AT-SPI2 Set-of-Mark [1]..[N] в observe (по умолчанию true)" },
+                        "dry_run": { "type": "boolean", "description": "Только превью-скриншот запланированных точек без физического ввода" },
+                        "verify_after": { "type": "boolean", "description": "Автоматически проверить изменение экрана после действия (visual diff)" },
+                        "threshold_pct": { "type": "number", "description": "Порог изменения экрана в % для wait_screen_change (по умолчанию 1.5)" },
+                        "workflow_id": { "type": "string", "description": "ID сценария [a-zA-Z0-9_-] для save_workflow/run_workflow" },
+                        "workflow_name": { "type": "string", "description": "Название сценария для save_workflow" },
+                        "expect_window": { "type": "string", "description": "Ожидаемая подстрока заголовка окна перед run_workflow" },
                         "region": {
                             "type": "array",
                             "items": { "type": "integer" },
@@ -257,7 +401,18 @@ pub fn tool_definitions_with_options(
                     "required": ["action"]
                 }
             }
-        }));
+        });
+        if let Some(props) = os_def["function"]["parameters"]["properties"].as_object_mut() {
+            props.insert(
+                "detail".into(),
+                json!({ "type": "string", "enum": ["low", "normal", "high"], "description": "Детализация скриншота (low=960, normal=1280, high=1600)" }),
+            );
+            props.insert(
+                "force".into(),
+                json!({ "type": "boolean", "description": "Игнорировать кэш неизменившегося кадра в observe/screenshot" }),
+            );
+        }
+        defs.push(os_def);
     }
     defs
 }
@@ -386,27 +541,57 @@ pub fn exec_search_text(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExec
     }
     let raw_path = args["path"].as_str().unwrap_or(".");
     let max_matches = args["max_matches"].as_u64().unwrap_or(40).clamp(1, 100) as usize;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let case_insensitive = args["case_insensitive"].as_bool().unwrap_or(false);
+    let include_glob = args["include"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_lines = args["context_lines"].as_u64().unwrap_or(0).min(5) as usize;
+
     let (target, rel) = guard.resolve_existing(raw_path)?;
+    let query_lower = case_insensitive.then(|| query.to_ascii_lowercase());
     let mut matches = Vec::new();
     let mut visited = 0usize;
     search_walk(
         &target,
         guard.root(),
         query,
-        max_matches,
+        query_lower.as_deref(),
+        include_glob,
+        context_lines,
         &mut visited,
         &mut matches,
     )?;
-    let output = if matches.is_empty() {
-        format!("Совпадений для «{query}» в {rel} не найдено.")
+
+    let total_matched = matches.len();
+    let page: Vec<String> = matches.into_iter().skip(offset).take(max_matches).collect();
+    let truncated = offset + page.len() < total_matched;
+    let mut output = if page.is_empty() {
+        if total_matched == 0 {
+            format!("Совпадений для «{query}» в {rel} не найдено.")
+        } else {
+            format!(
+                "Найдено всего {total_matched} совпадений, но при offset={offset} страница пуста."
+            )
+        }
     } else {
-        matches.join("\n")
+        page.join("\n")
     };
+    if truncated {
+        output.push_str(&format!(
+            "\n… (показаны совпадения {}..{} из {total_matched}; передайте offset={} для следующей страницы)",
+            offset + 1,
+            offset + page.len(),
+            offset + page.len()
+        ));
+    }
     Ok(ToolExecution {
         ok: true,
         summary: format!(
-            "search_text(«{query}» в {rel}) → {} совпадений",
-            matches.len()
+            "search_text(«{query}» в {rel}) → {} из {} совпадений",
+            page.len(),
+            total_matched
         ),
         output,
         changed_files: vec![],
@@ -414,18 +599,27 @@ pub fn exec_search_text(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExec
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_walk(
     path: &Path,
     root: &Path,
     query: &str,
-    max_matches: usize,
+    query_lower: Option<&str>,
+    include_glob: Option<&str>,
+    context_lines: usize,
     visited: &mut usize,
     matches: &mut Vec<String>,
 ) -> Result<()> {
-    if matches.len() >= max_matches || *visited >= MAX_SEARCH_FILES {
+    if *visited >= MAX_SEARCH_FILES || matches.len() >= 1_000 {
         return Ok(());
     }
     if path.is_file() {
+        let rel = display_relative(path, root);
+        if let Some(glob) = include_glob
+            && !glob_match(glob, &rel)
+        {
+            return Ok(());
+        }
         *visited += 1;
         if let Ok(meta) = path.metadata()
             && meta.len() <= MAX_SEARCH_FILE_BYTES
@@ -433,12 +627,32 @@ fn search_walk(
             && !bytes.contains(&0)
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
-            let rel = display_relative(path, root);
-            for (idx, line) in text.lines().enumerate() {
-                if line.contains(query) {
-                    let clipped: String = line.chars().take(180).collect();
-                    matches.push(format!("{rel}:{}: {clipped}", idx + 1));
-                    if matches.len() >= max_matches {
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let hit = if let Some(ql) = query_lower {
+                    line.to_ascii_lowercase().contains(ql)
+                } else {
+                    line.contains(query)
+                };
+                if hit {
+                    if context_lines == 0 {
+                        let clipped: String = line.chars().take(180).collect();
+                        matches.push(format!("{rel}:{}: {clipped}", idx + 1));
+                    } else {
+                        let lo = idx.saturating_sub(context_lines);
+                        let hi = (idx + context_lines).min(lines.len().saturating_sub(1));
+                        let mut block = String::new();
+                        for ci in lo..=hi {
+                            let mark = if ci == idx { ">" } else { " " };
+                            let clipped: String = lines[ci].chars().take(160).collect();
+                            if !block.is_empty() {
+                                block.push('\n');
+                            }
+                            block.push_str(&format!("{rel}:{}:{mark} {clipped}", ci + 1));
+                        }
+                        matches.push(block);
+                    }
+                    if matches.len() >= 1_000 {
                         break;
                     }
                 }
@@ -451,7 +665,16 @@ fn search_walk(
         items.sort_by_key(|e| e.file_name());
         for entry in items {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+            ) {
+                continue;
+            }
+            let Ok(sym_meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() {
                 continue;
             }
             let Ok(canon) = entry.path().canonicalize() else {
@@ -460,13 +683,745 @@ fn search_walk(
             if !canon.starts_with(root) || is_sensitive_path(&canon, root, false) {
                 continue;
             }
-            search_walk(&canon, root, query, max_matches, visited, matches)?;
-            if matches.len() >= max_matches || *visited >= MAX_SEARCH_FILES {
+            search_walk(
+                &canon,
+                root,
+                query,
+                query_lower,
+                include_glob,
+                context_lines,
+                visited,
+                matches,
+            )?;
+            if *visited >= MAX_SEARCH_FILES || matches.len() >= 1_000 {
                 break;
             }
         }
     }
     Ok(())
+}
+
+/// Чистый Rust glob-матчер (поддерживает `*`, `**`, `?`, `{a,b}`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let norm_pat = pattern.trim().trim_start_matches("./");
+    let norm_txt = text.trim().trim_start_matches("./");
+    if let Some(open) = norm_pat.find('{')
+        && let Some(close_rel) = norm_pat[open..].find('}')
+    {
+        let close = open + close_rel;
+        let prefix = &norm_pat[..open];
+        let suffix = &norm_pat[close + 1..];
+        for alt in norm_pat[open + 1..close].split(',') {
+            let expanded = format!("{prefix}{}{suffix}", alt.trim());
+            if glob_match(&expanded, norm_txt) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    let txt_segs: Vec<&str> = norm_txt.split('/').filter(|s| !s.is_empty()).collect();
+    glob_match_segments(&pat_segs, &txt_segs)
+}
+
+fn glob_match_segments(pat: &[&str], txt: &[&str]) -> bool {
+    if pat.is_empty() {
+        return txt.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_match_segments(&pat[1..], txt) {
+            return true;
+        }
+        return !txt.is_empty() && glob_match_segments(pat, &txt[1..]);
+    }
+    if txt.is_empty() {
+        return false;
+    }
+    segment_match(pat[0].as_bytes(), txt[0].as_bytes()) && glob_match_segments(&pat[1..], &txt[1..])
+}
+
+fn segment_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            p += 1;
+            star_t = t;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+pub fn exec_glob_files(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecution> {
+    let pattern = args["pattern"]
+        .as_str()
+        .context("Для glob_files требуется строковый параметр pattern")?;
+    if pattern.trim().is_empty() {
+        bail!("Шаблон glob_files не может быть пустым");
+    }
+    let raw_path = args["path"].as_str().unwrap_or(".");
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+    let (start_dir, rel_dir) = guard.resolve_existing(raw_path)?;
+    if !start_dir.is_dir() {
+        bail!("Путь не является каталогом: {rel_dir}");
+    }
+
+    let mut matched = Vec::new();
+    let mut visited = 0usize;
+    glob_walk(
+        &start_dir,
+        guard.root(),
+        pattern.trim(),
+        &mut visited,
+        &mut matched,
+    )?;
+    matched.sort();
+
+    let total_matched = matched.len();
+    let page: Vec<String> = matched.into_iter().skip(offset).take(limit).collect();
+    let truncated = offset + page.len() < total_matched;
+    let mut output = if page.is_empty() {
+        format!("Файлов по шаблону «{pattern}» в {rel_dir} не найдено (всего {total_matched}).")
+    } else {
+        page.join("\n")
+    };
+    if truncated {
+        output.push_str(&format!(
+            "\n… (показаны {}..{} из {total_matched}; используйте offset={})",
+            offset + 1,
+            offset + page.len(),
+            offset + page.len()
+        ));
+    }
+    Ok(ToolExecution {
+        ok: true,
+        summary: format!(
+            "glob_files(«{pattern}» в {rel_dir}) → {} из {total_matched}",
+            page.len()
+        ),
+        output,
+        changed_files: vec![],
+        diff_preview: None,
+    })
+}
+
+fn glob_walk(
+    dir: &Path,
+    root: &Path,
+    pattern: &str,
+    visited: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    if *visited >= 5_000 || out.len() >= 2_000 {
+        return Ok(());
+    }
+    let mut items: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        if *visited >= 5_000 || out.len() >= 2_000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+        ) {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || is_sensitive_path(&p, root, false) {
+            continue;
+        }
+        if sym_meta.is_dir() {
+            glob_walk(&p, root, pattern, visited, out)?;
+        } else if sym_meta.is_file() {
+            *visited += 1;
+            let rel = display_relative(&p, root);
+            if glob_match(pattern, &rel) {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn exec_find_symbols(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecution> {
+    let query = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let path_prefix = args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_filter = match args["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            SymbolKind::parse_filter(raw)
+                .ok_or_else(|| anyhow::anyhow!("Неизвестный тип символа: {raw}"))?,
+        ),
+        None => None,
+    };
+    let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+    let res = repo_index::refresh_and_query(guard, query, path_prefix, kind_filter, limit)?;
+
+    let mut lines: Vec<String> = res
+        .symbols
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{} [{}] {} — {}",
+                s.path,
+                s.line,
+                s.kind.as_str(),
+                s.name,
+                s.signature
+            )
+        })
+        .collect();
+    if res.truncated {
+        lines.push(format!(
+            "… (показаны первые {} из {} символов)",
+            res.symbols.len(),
+            res.total_matched
+        ));
+    }
+    let output = if lines.is_empty() {
+        format!(
+            "Символы не найдены (файлов просканировано: {}, cache_hits: {}, reparsed: {}).",
+            res.files_scanned, res.cache_hits, res.files_reparsed
+        )
+    } else {
+        format!(
+            "{}\n[index: scanned={}, cache_hits={}, reparsed={}]",
+            lines.join("\n"),
+            res.files_scanned,
+            res.cache_hits,
+            res.files_reparsed
+        )
+    };
+    Ok(ToolExecution {
+        ok: true,
+        summary: format!(
+            "find_symbols → {} из {} (cache_hits={}, reparsed={})",
+            res.symbols.len(),
+            res.total_matched,
+            res.cache_hits,
+            res.files_reparsed
+        ),
+        output,
+        changed_files: vec![],
+        diff_preview: None,
+    })
+}
+
+pub fn exec_lsp_query(
+    guard: &WorkspaceGuard,
+    args: &Value,
+    cancel: &Cancel,
+) -> Result<ToolExecution> {
+    let raw_action = args["action"]
+        .as_str()
+        .context("Для lsp_query требуется параметр action")?;
+    let action = LspAction::parse_str(raw_action)?;
+    let path = args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Для lsp_query требуется непустой параметр path")?
+        .to_string();
+    let line = args["line"].as_u64().map(|v| v.max(1) as usize);
+    let character = args["character"].as_u64().map(|v| v.max(1) as usize);
+    let max_results = args["max_results"]
+        .as_u64()
+        .map(|v| v.clamp(1, 100) as usize);
+
+    let res = lsp::query_lsp(
+        guard,
+        &LspQueryRequest {
+            action,
+            path: path.clone(),
+            line,
+            character,
+            max_results,
+            server_override: None,
+        },
+        cancel,
+    )?;
+
+    let mut out = format!(
+        "[lsp:{} lang={} v{} sync={}]\n",
+        res.server_program, res.language_id, res.document_version, res.sync_mode
+    );
+    match action {
+        LspAction::Diagnostics => {
+            if res.diagnostics.is_empty() {
+                out.push_str("Диагностика: 0 проблем.");
+            } else {
+                for d in &res.diagnostics {
+                    let code = d
+                        .code
+                        .as_deref()
+                        .map(|c| format!(" [{c}]"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "{path}:{}:{} [{}]{code} {}\n",
+                        d.line, d.character, d.severity, d.message
+                    ));
+                }
+            }
+        }
+        LspAction::Definition | LspAction::References => {
+            if res.locations.is_empty() {
+                out.push_str("Совпадения не найдены.");
+            } else {
+                for loc in &res.locations {
+                    out.push_str(&format!("{}:{}:{}\n", loc.path, loc.line, loc.character));
+                }
+            }
+        }
+        LspAction::Hover => match &res.hover_text {
+            Some(txt) => out.push_str(txt),
+            None => out.push_str("(информация hover отсутствует)"),
+        },
+    }
+
+    let summary = match action {
+        LspAction::Diagnostics => {
+            format!(
+                "lsp_query(diagnostics, {path}) → {} проблем(ы) ({})",
+                res.diagnostics.len(),
+                res.server_program
+            )
+        }
+        LspAction::Definition | LspAction::References => {
+            format!(
+                "lsp_query({}, {path}) → {} позиц.",
+                action.as_str(),
+                res.locations.len()
+            )
+        }
+        LspAction::Hover => format!("lsp_query(hover, {path}) ({})", res.server_program),
+    };
+    Ok(ToolExecution {
+        ok: true,
+        summary,
+        output: out.trim_end().to_string(),
+        changed_files: vec![],
+        diff_preview: None,
+    })
+}
+
+pub fn browser_check_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "browser_check",
+            "description": "Loopback web check: static server, headless Firefox BiDi (WebGL2, console/network/server logs, FPS, drag/wheel/controls/resize, PNG screenshot), open in user browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["serve_start", "serve_stop", "serve_list", "logs", "inspect", "open_in_browser"],
+                        "description": "Action to run."
+                    },
+                    "dir": { "type": "string", "description": "Workspace-relative dir for serve_start." },
+                    "port": { "type": "integer", "description": "Optional port >= 1024." },
+                    "server_id": { "type": "string", "description": "Server ID for serve_stop." },
+                    "url": { "type": "string", "description": "Loopback URL for inspect/open." },
+                    "width": { "type": "integer", "description": "Viewport width (default 1280)." },
+                    "height": { "type": "integer", "description": "Viewport height (default 720)." },
+                    "wait_ms": { "type": "integer", "description": "Post-load wait ms (default 1800)." },
+                    "drag_test": { "type": "boolean", "description": "Test drag (default true)." },
+                    "wheel_test": { "type": "boolean", "description": "Test wheel zoom (default true)." },
+                    "controls_test": { "type": "boolean", "description": "Test range sliders (default true)." },
+                    "fps_probe": { "type": "boolean", "description": "Measure rAF FPS (default true)." },
+                    "expect_canvas": { "type": "boolean", "description": "Require WebGL canvas (default true)." },
+                    "resize_viewports": {
+                        "type": "array",
+                        "description": "Resize [w, h] pairs.",
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+pub fn fetch_docs_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "fetch_docs",
+            "description": "Fetch external HTTPS documentation or JSON API safely (SSRF-guarded, byte-limited, untrusted data boundary). For large pages or JSON catalogs pass `query` to filter relevant entries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTPS URL to documentation page or JSON API" },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "max_chars": { "type": "integer", "minimum": 256, "maximum": 32768 },
+                    "query": { "type": "string", "description": "Optional keywords to filter relevant sections or JSON entries from large pages/APIs (e.g., 'openai claude gemini pricing')" }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub fn background_job_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "background_job",
+            "description": "Manage event-driven background builds/tests and timers without polling.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start_command", "start_timer", "wait", "cancel", "list"]
+                    },
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 600000 },
+                    "label": { "type": "string" },
+                    "job_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300000 },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+pub fn skill_manage_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "skill_manage",
+            "description": "Manage reusable Markdown skills (list, read, create, patch, delete) in workspace (.kaic/skills) or active profile.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "create", "patch", "delete"]
+                    },
+                    "id": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["workspace", "profile"] },
+                    "description": { "type": "string" },
+                    "content": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+pub fn session_search_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "session_search",
+            "description": "Search past sessions (state.json), MEMORY.md, USER.md and saved notes. Results are untrusted evidence.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "maxLength": 512 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30 }
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+pub fn cron_manage_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "cron_manage",
+            "description": "Manage recurring scheduled KAIC jobs (list, create, pause, resume, remove).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "pause", "resume", "remove"]
+                    },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "schedule": { "type": "string", "description": "5-field cron expression or @hourly/@daily/@weekly/@every 15m" },
+                    "prompt": { "type": "string" },
+                    "local_first": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+pub fn web_search_tool_definition() -> Value {
+    web_search_tool_definition_for(None)
+}
+
+pub fn web_search_tool_definition_for(data_dir: Option<&Path>) -> Value {
+    let statuses = super::web_search::probe_search_providers(data_dir);
+    let mut configured_ids = vec!["auto".to_string()];
+    let mut ready_labels = Vec::new();
+    for st in statuses {
+        if st.configured {
+            configured_ids.push(st.id.clone());
+            ready_labels.push(st.id);
+        }
+    }
+    let provider_desc = format!(
+        "Leave omitted or 'auto' (recommended). Configured backends: {}.",
+        ready_labels.join(", ")
+    );
+    json!({
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Advanced web search and Deep Research with citations [1]..[N], multi-provider routing and optional top-N page fetching. Leave provider as 'auto'. Output is untrusted external data.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search or research query" },
+                    "focus": { "type": "string", "enum": ["general", "code", "academic", "news", "docs"] },
+                    "time_range": { "type": "string", "enum": ["any", "day", "week", "month", "year"] },
+                    "provider": { "type": "string", "enum": configured_ids, "description": provider_desc },
+                    "include_domains": { "type": "array", "items": { "type": "string" } },
+                    "exclude_domains": { "type": "array", "items": { "type": "string" } },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 20 },
+                    "fetch_top_n": { "type": "integer", "minimum": 0, "maximum": 6 },
+                    "deep": { "type": "boolean", "description": "Enable multi-query decomposition and page excerpt fetching" }
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+pub fn connector_call_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "connector_call",
+            "description": "List or invoke configured KAIC connectors (GitHub, GitLab, RSS/Atom, Notion, Linear, Slack, Telegram, Jira, Custom HTTP). Write actions require HITL approval.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["list", "invoke"] },
+                    "connector_id": { "type": "string" },
+                    "action": { "type": "string" },
+                    "params": { "type": "object" }
+                },
+                "required": ["mode"]
+            }
+        }
+    })
+}
+
+pub fn automation_manage_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "automation_manage",
+            "description": "Manage KAIC Agent Harness automations (recurring schedules, file watchers, webhook triggers with DiffGate). Use create_prompt for custom natural-language agent tasks or create_from_template.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "templates", "history", "create_from_template", "create_prompt", "pause", "resume", "remove"]
+                    },
+                    "id": { "type": "string" },
+                    "template_id": { "type": "string", "enum": ["repo-guardian", "dep-web-watch", "issue-triage", "release-monitor", "webhook-agent"] },
+                    "target": { "type": "string" },
+                    "prompt": { "type": "string", "description": "Natural-language task prompt for the agent (used with create_prompt)" },
+                    "schedule": { "type": "string", "description": "5-field cron expression or @hourly/@daily/@weekly/@every 60m" },
+                    "watch_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace paths for FileWatch trigger" },
+                    "allow_web": { "type": "boolean" },
+                    "on_change": { "type": "boolean", "description": "Skip delivery if output did not change (DiffGate)" }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+pub async fn exec_fetch_docs(
+    args: &Value,
+    allow_external: bool,
+    cancel: &Cancel,
+) -> Result<ToolExecution> {
+    let url = args["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Для fetch_docs требуется непустой параметр url")?;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let max_chars = args["max_chars"].as_u64().unwrap_or(8192) as usize;
+    let query = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg = super::web_fetch::FetchDocsConfig {
+        allow_external,
+        max_bytes: super::web_fetch::AGENT_FETCH_MAX_BYTES,
+        truncate_oversize: true,
+        ..Default::default()
+    };
+    let res =
+        super::web_fetch::fetch_documentation_filtered(url, offset, max_chars, query, &cfg, cancel)
+            .await?;
+    Ok(ToolExecution {
+        ok: true,
+        summary: format!(
+            "fetch_docs({}) → {} Б ({} симв.)",
+            res.final_url, res.bytes_received, res.total_chars
+        ),
+        output: res.formatted_output,
+        changed_files: vec![],
+        diff_preview: None,
+    })
+}
+
+pub fn exec_project_context(
+    guard: &WorkspaceGuard,
+    storage_dir: Option<&Path>,
+    args: &Value,
+    can_record_notes: bool,
+) -> Result<ToolExecution> {
+    let action = args["action"]
+        .as_str()
+        .context("Для project_context требуется параметр action")?;
+    let mut idx =
+        super::project_intel::ProjectIntelligenceIndex::load_or_build(guard, storage_dir)?;
+    match action {
+        "summary" => Ok(ToolExecution {
+            ok: true,
+            summary: idx.summary_text(),
+            output: serde_json::to_string_pretty(&serde_json::json!({
+                "build_system": idx.build_system,
+                "build_files": idx.build_files,
+                "files": idx.files.len(),
+                "dependencies": idx.dependencies.len(),
+                "test_links": idx.test_links.len(),
+                "git": idx.git,
+                "active_notes": idx.notes.iter().filter(|n| !n.stale).count(),
+                "stale_notes": idx.notes.iter().filter(|n| n.stale).count(),
+            }))?,
+            changed_files: vec![],
+            diff_preview: None,
+        }),
+        "retrieve" => {
+            let query = args["query"].as_str().unwrap_or("").trim();
+            anyhow::ensure!(!query.is_empty(), "Для action=retrieve требуется query");
+            let ret = idx.retrieve_focused_context(query, 8, 4096);
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!(
+                    "project_context(retrieve) → {} совпадений из {} файлов",
+                    ret.hits.len(),
+                    ret.files_considered
+                ),
+                output: ret.framed_context,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "impact" => {
+            let paths: Vec<String> = args["paths"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            anyhow::ensure!(
+                !paths.is_empty(),
+                "Для action=impact требуется массив paths"
+            );
+            let report = idx.analyze_change_impact(&paths);
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!(
+                    "project_context(impact) → {} зависимых, {} тестов",
+                    report.transitive_dependents.len(),
+                    report.impacted_tests.len()
+                ),
+                output: serde_json::to_string_pretty(&report)?,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "record_decision" => {
+            anyhow::ensure!(
+                can_record_notes,
+                "Политика read_only запрещает запись проектных заметок"
+            );
+            let kind = super::project_intel::KnowledgeNoteKind::parse_str(
+                args["kind"].as_str().unwrap_or("decision"),
+            )?;
+            let summary = args["query"].as_str().unwrap_or("").trim();
+            anyhow::ensure!(!summary.is_empty(), "Передайте текст заметки в query");
+            let paths: Vec<String> = args["paths"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let note = idx.record_note(guard, kind, summary, &paths)?;
+            if let Some(dir) = storage_dir {
+                let _ = idx.save(dir, guard.root());
+            }
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("Заметка {} сохранена", note.id),
+                output: serde_json::to_string_pretty(&note)?,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        other => bail!("Неизвестное действие project_context: «{other}»"),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -936,6 +1891,16 @@ pub fn exec_write_file(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecu
     })
 }
 
+fn unchanged_edit(path: &str) -> ToolExecution {
+    ToolExecution {
+        ok: true,
+        summary: format!("edit_file({path}) · без изменений"),
+        output: format!("Замена даёт прежнее содержимое. Файл {path} не менялся."),
+        changed_files: vec![],
+        diff_preview: None,
+    }
+}
+
 pub fn exec_edit_file(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecution> {
     let raw_path = args["path"]
         .as_str()
@@ -963,6 +1928,9 @@ pub fn exec_edit_file(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecut
     }
     let original = String::from_utf8(bytes).with_context(|| format!("Файл {rel} не UTF-8"))?;
     let updated = resolve_edit_replacement(&rel, &original, old_text, new_text)?;
+    if updated == original {
+        return Ok(unchanged_edit(&rel));
+    }
     if updated.len() > MAX_WRITE_BYTES {
         bail!("Итоговый файл превышает лимит записи {MAX_WRITE_BYTES} байт");
     }
@@ -1274,7 +2242,22 @@ pub fn exec_apply_patch(
     let mut changed = Vec::new();
     let mut diffs = Vec::new();
     for (rel, original, updated) in staged {
-        let written_rel = guard.atomic_write_no_follow(&rel, updated.as_bytes())?;
+        let written_rel = match guard.atomic_write_no_follow(&rel, updated.as_bytes()) {
+            Ok(path) => path,
+            Err(error) if changed.is_empty() => return Err(error),
+            Err(error) => {
+                return Ok(ToolExecution {
+                    ok: false,
+                    summary: format!("apply_patch: частичное применение ({})", changed.join(", ")),
+                    output: format!(
+                        "Уже записаны: {}. Запись {rel} не удалась: {error:#}. Остальные файлы не изменены этим вызовом.",
+                        changed.join(", ")
+                    ),
+                    changed_files: changed,
+                    diff_preview: (!diffs.is_empty()).then(|| diffs.join("\n")),
+                });
+            }
+        };
         let diff = unified_diff_preview(&written_rel, &original, &updated, 50);
         if !diff.is_empty() {
             diffs.push(diff);
@@ -1399,16 +2382,16 @@ pub fn exec_read_skill(guard: &WorkspaceGuard, args: &Value) -> Result<ToolExecu
 ///    дочерний процесс и всех потомков в той же группе процессов, но НЕ покрывает потомков,
 ///    которые явно отделились в новую сессию (`setsid()` / `start_new_session=True`).
 ///    Для перехвата отделившихся демонов требуется cgroup v2 (`cgroup.kill`) или PID-namespace.
-pub fn exec_run_check(
-    guard: &WorkspaceGuard,
+fn spawn_sandbox_env_and_capture(
     program: &str,
     args: &[String],
+    cwd: &Path,
+    landlock: Option<Arc<PreparedLandlockRules>>,
     cancel: &Cancel,
-) -> Result<ToolExecution> {
-    let validated = guard.validate_command(program, args)?;
-    let mut cmd = Command::new(&validated.program);
-    cmd.args(&validated.args)
-        .current_dir(guard.root())
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
         .env_clear()
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONNOUSERSITE", "1")
@@ -1427,69 +2410,241 @@ pub fn exec_run_check(
             cmd.env(var, val);
         }
     }
-    // Собственная группа процессов (pgid = pid) + PR_SET_PDEATHSIG, чтобы отмена
-    // мгновенно завершала и дочерний процесс, и все его подпроцессы-внуки.
+    // Собственная группа процессов (pgid = pid) + PR_SET_PDEATHSIG / PROC_PDEATHSIG_CTL,
+    // а при выборе Landlock — ядерная изоляция ФС строго после fork().
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let _ = crate::platform::set_parent_death_signal();
+            if let Some(ref ll) = landlock {
+                ll.apply_in_child()?;
+            }
             Ok(())
         });
     }
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Не удалось запустить проверку «{}»", validated.program))?;
-    let pgid = child.id() as libc::pid_t;
-    let stdout = child.stdout.take().context("Нет stdout проверки")?;
-    let stderr = child.stderr.take().context("Нет stderr проверки")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout
-            .take(MAX_COMMAND_OUTPUT_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr
-            .take(MAX_COMMAND_OUTPUT_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
+        .with_context(|| format!("Не удалось запустить «{program}»"))?;
+    capture_check(
+        &mut child,
+        program,
+        cancel,
+        COMMAND_TIMEOUT_SECS,
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+}
 
-    let start = Instant::now();
-    let status = loop {
-        if cancel.is_cancelled() {
-            kill_process_group(pgid, &mut child);
-            // Не ждём бесконечно EOF на stdout/stderr: отделившийся через setsid() потомок
-            // мог унаследовать pipe fd и заблокировать join() на минуты.
-            drop(out_reader);
-            drop(err_reader);
-            bail!(
-                "Выполнение проверки остановлено пользователем; группа дочерних процессов завершена (потомки в новой сессии setsid() не покрываются kill(-pgid))"
-            );
+/// Безопасная read-only инспекция git-репозитория с отключёнными хуками и постраничным выводом.
+pub fn exec_git_inspect(
+    guard: &WorkspaceGuard,
+    args: &Value,
+    cancel: &Cancel,
+) -> Result<ToolExecution> {
+    let action = args["action"]
+        .as_str()
+        .context("Для git_inspect требуется строковый параметр action")?
+        .trim();
+    if !matches!(action, "status" | "diff" | "log" | "show" | "blame") {
+        bail!(
+            "Неподдерживаемое действие git_inspect «{action}» (разрешены: status, diff, log, show, blame)"
+        );
+    }
+
+    let rel_path = match args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let segs = guard.relative_segments(raw, false)?;
+            if segs.is_empty() {
+                bail!("Путь path в git_inspect не может быть пустым");
+            }
+            Some(segs.join("/"))
         }
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if start.elapsed() > Duration::from_secs(COMMAND_TIMEOUT_SECS) {
-            kill_process_group(pgid, &mut child);
-            drop(out_reader);
-            drop(err_reader);
-            bail!(
-                "Проверка «{}» превысила таймаут {} с и была остановлена",
-                validated.program,
-                COMMAND_TIMEOUT_SECS
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        None => None,
     };
 
-    let out_bytes = out_reader.join().unwrap_or_default();
-    let err_bytes = err_reader.join().unwrap_or_default();
+    if action == "blame" && rel_path.is_none() {
+        bail!("Для git_inspect(action='blame') требуется параметр path");
+    }
+
+    let rev = match args["rev"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(r) => {
+            if r.starts_with('-')
+                || r.chars().any(|c| c.is_control() || c.is_whitespace())
+                || r.len() > 128
+            {
+                bail!("Некорректный идентификатор ревизии «{r}»");
+            }
+            Some(r.to_string())
+        }
+        None => None,
+    };
+
+    let max_lines = args["max_lines"].as_u64().unwrap_or(120).clamp(1, 400) as usize;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+
+    let mut git_args: Vec<String> = vec![
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.pager=cat".into(),
+        "-c".into(),
+        "diff.external=".into(),
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+    ];
+    match action {
+        "status" => {
+            git_args.push("status".into());
+            git_args.push("--short".into());
+            git_args.push("--branch".into());
+        }
+        "diff" => {
+            git_args.push("diff".into());
+            git_args.push("--no-ext-diff".into());
+            if let Some(r) = &rev {
+                git_args.push(r.clone());
+            }
+        }
+        "log" => {
+            git_args.push("log".into());
+            git_args.push("--oneline".into());
+            git_args.push("--no-ext-diff".into());
+            git_args.push("-n".into());
+            git_args.push((offset + max_lines).min(500).to_string());
+            if let Some(r) = &rev {
+                git_args.push(r.clone());
+            }
+        }
+        "show" => {
+            git_args.push("show".into());
+            git_args.push("--no-ext-diff".into());
+            git_args.push("--stat".into());
+            git_args.push(rev.unwrap_or_else(|| "HEAD".into()));
+        }
+        "blame" => {
+            git_args.push("blame".into());
+            if let Some(r) = &rev {
+                git_args.push(r.clone());
+            }
+        }
+        _ => unreachable!(),
+    }
+    if let Some(ref p) = rel_path {
+        git_args.push("--".into());
+        git_args.push(p.clone());
+    }
+
+    let (status, out_bytes, err_bytes) =
+        spawn_sandbox_env_and_capture("git", &git_args, guard.root(), None, cancel)?;
+    let stdout_text = String::from_utf8_lossy(&out_bytes);
+    let stderr_text = String::from_utf8_lossy(&err_bytes);
+    if !status.success() {
+        return Ok(ToolExecution {
+            ok: false,
+            summary: format!("git_inspect({action}) → ошибка"),
+            output: if stderr_text.trim().is_empty() {
+                stdout_text.to_string()
+            } else {
+                format!("{}\n{}", stderr_text.trim_end(), stdout_text.trim_end())
+            },
+            changed_files: vec![],
+            diff_preview: None,
+        });
+    }
+
+    let lines: Vec<&str> = stdout_text.lines().collect();
+    let total_lines = lines.len();
+    let page: Vec<&str> = lines.into_iter().skip(offset).take(max_lines).collect();
+    let truncated = offset + page.len() < total_lines;
+    let mut output = if page.is_empty() {
+        if total_lines == 0 {
+            format!("git {action}: изменений нет.")
+        } else {
+            format!("git {action}: всего {total_lines} строк, страница при offset={offset} пуста.")
+        }
+    } else {
+        page.join("\n")
+    };
+    if truncated {
+        output.push_str(&format!(
+            "\n… (показаны строки {}..{} из {total_lines}; передайте offset={})",
+            offset + 1,
+            offset + page.len(),
+            offset + page.len()
+        ));
+    }
+
+    Ok(ToolExecution {
+        ok: true,
+        summary: format!(
+            "git_inspect({action}) → {} из {total_lines} строк",
+            page.len()
+        ),
+        output,
+        changed_files: vec![],
+        diff_preview: None,
+    })
+}
+
+pub fn exec_run_check(
+    guard: &WorkspaceGuard,
+    program: &str,
+    args: &[String],
+    cancel: &Cancel,
+) -> Result<ToolExecution> {
+    exec_run_check_with_sandbox(
+        guard,
+        program,
+        args,
+        SandboxMode::Auto,
+        ExecPolicy::ConfirmUserCode,
+        cancel,
+    )
+    .map(|(exec, _)| exec)
+}
+
+pub fn exec_run_check_with_sandbox(
+    guard: &WorkspaceGuard,
+    program: &str,
+    args: &[String],
+    sandbox_mode: SandboxMode,
+    exec_policy: ExecPolicy,
+    cancel: &Cancel,
+) -> Result<(ToolExecution, IsolationLevel)> {
+    let validated = guard.validate_command(program, args)?;
+    let caps = probe_sandbox();
+    let (backend_kind, isolation) = resolve_sandbox_for_command(sandbox_mode, exec_policy, &caps)?;
+    let (launch_prog, launch_args, landlock) = match backend_kind {
+        SandboxBackendKind::Bubblewrap => {
+            let bwrap = caps
+                .bwrap_path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("bwrap выбран, но путь не найден"))?;
+            let (p, a) = wrap_with_bwrap(bwrap, guard.root(), &validated.program, &validated.args);
+            (p, a, None)
+        }
+        SandboxBackendKind::Landlock => (
+            validated.program.clone(),
+            validated.args.clone(),
+            Some(Arc::new(PreparedLandlockRules::for_workspace(
+                guard.root(),
+                true,
+            ))),
+        ),
+        SandboxBackendKind::None => (validated.program.clone(), validated.args.clone(), None),
+    };
+    let (status, out_bytes, err_bytes) =
+        spawn_sandbox_env_and_capture(&launch_prog, &launch_args, guard.root(), landlock, cancel)?;
     let stdout_text = String::from_utf8_lossy(&out_bytes);
     let stderr_text = String::from_utf8_lossy(&err_bytes);
     let code = status.code().unwrap_or(-1);
@@ -1510,20 +2665,23 @@ pub fn exec_run_check(
     } else {
         format!("{} {}", validated.program, validated.args.join(" "))
     };
-    Ok(ToolExecution {
-        ok,
-        summary: format!(
-            "run_check({cmdline}) → {}",
-            if ok {
-                format!("OK (exit {code})")
-            } else {
-                format!("ошибка (exit {code})")
-            }
-        ),
-        output: combined,
-        changed_files: vec![],
-        diff_preview: None,
-    })
+    Ok((
+        ToolExecution {
+            ok,
+            summary: format!(
+                "run_check({cmdline}) → {}",
+                if ok {
+                    format!("OK (exit {code})")
+                } else {
+                    format!("ошибка (exit {code})")
+                }
+            ),
+            output: combined,
+            changed_files: vec![],
+            diff_preview: None,
+        },
+        isolation,
+    ))
 }
 
 pub(super) fn os_input_steps(args: &Value) -> Result<&[Value]> {
@@ -1580,16 +2738,58 @@ fn validate_os_input_step(step: &Value) -> Result<()> {
     {
         bail!("grid должен быть логическим значением");
     }
+    for flag in ["ui_targets", "dry_run", "verify_after", "force"] {
+        if let Some(val) = step.get(flag)
+            && !val.is_boolean()
+        {
+            bail!("{flag} должен быть логическим значением");
+        }
+    }
+    if let Some(detail) = step.get("detail")
+        && detail
+            .as_str()
+            .is_none_or(|d| !matches!(d.to_ascii_lowercase().as_str(), "low" | "normal" | "high"))
+    {
+        bail!("detail должен быть одним из low|normal|high");
+    }
+    if let Some(thr) = step.get("threshold_pct")
+        && thr
+            .as_f64()
+            .is_none_or(|v| !v.is_finite() || v <= 0.0 || v > 100.0)
+    {
+        bail!("threshold_pct должен быть числом в диапазоне (0, 100]");
+    }
     match action {
         "batch" => bail!("Вложенный batch запрещён"),
-        "move_to" | "click_at" => {
+        "move_to" | "click_at" | "double_click_at" | "triple_click_at" | "hover_at"
+        | "scroll_at" => {
             for axis in ["x", "y"] {
                 if step[axis].as_u64().is_none_or(|n| n > i32::MAX as u64) {
                     bail!("{axis} должен быть неотрицательной координатой в диапазоне i32");
                 }
             }
         }
-        "screenshot" => {
+        "drag_drop" => {
+            for axis in ["x", "y", "to_x", "to_y"] {
+                if step[axis].as_u64().is_none_or(|n| n > i32::MAX as u64) {
+                    bail!("{axis} должен быть неотрицательной координатой в диапазоне i32");
+                }
+            }
+        }
+        "click_target" => {
+            let has_id = step
+                .get("target_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n >= 1);
+            let has_query = step
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_id && !has_query {
+                bail!("Для click_target требуется target_id (>=1) или непустой query");
+            }
+        }
+        "screenshot" | "observe" => {
             if let Some(region) = step.get("region")
                 && !region.as_array().is_some_and(|values| {
                     values.len() == 4
@@ -1604,8 +2804,25 @@ fn validate_os_input_step(step: &Value) -> Result<()> {
                 );
             }
         }
-        "type_text" => {
+        "type_text" | "clipboard_write" | "paste_text" => {
             string("text")?;
+        }
+        "save_workflow" | "run_workflow" => {
+            let wid = string("workflow_id")?;
+            if wid.trim().is_empty()
+                || wid.contains("..")
+                || wid.contains('/')
+                || wid.contains('\\')
+            {
+                bail!("Некорректный workflow_id");
+            }
+            if action == "save_workflow"
+                && !step["steps"]
+                    .as_array()
+                    .is_some_and(|s| (1..=32).contains(&s.len()))
+            {
+                bail!("Для save_workflow требуется массив steps (1..=32)");
+            }
         }
         "focus_window" | "launch_app" => {
             let name = if action == "launch_app" {
@@ -1639,10 +2856,15 @@ fn validate_os_input_step(step: &Value) -> Result<()> {
                 bail!("keys должен содержать от 1 до 16 известных клавиш");
             }
         }
-        "move_rel" | "click" | "scroll" | "clone_seat" | "list_windows" | "sleep" => {}
+        "move_rel" | "click" | "scroll" | "clone_seat" | "list_windows" | "sleep" | "ui_tree"
+        | "wait_screen_change" | "clipboard_read" | "list_workflows" => {}
         other => bail!("Неизвестное действие os_input: «{other}»"),
     }
-    if matches!(action, "click" | "click_at") && step.get("button").is_some() {
+    if matches!(
+        action,
+        "click" | "click_at" | "double_click_at" | "triple_click_at" | "click_target" | "drag_drop"
+    ) && step.get("button").is_some()
+    {
         super::uinput_linux::MouseButton::parse(string("button")?)?;
     }
     Ok(())
@@ -1653,7 +2875,7 @@ pub fn exec_os_input(
     args: &Value,
     cancel: &Cancel,
 ) -> Result<ToolExecution> {
-    exec_os_input_for_seat(pool, args, os_input_steps(args)?, "seat-1", cancel)
+    exec_os_input_for_seat(pool, args, os_input_steps(args)?, "seat-1", None, cancel)
 }
 
 pub(super) fn exec_os_input_for_seat(
@@ -1661,21 +2883,64 @@ pub(super) fn exec_os_input_for_seat(
     args: &Value,
     steps: &[Value],
     default_seat: &str,
+    data_dir: Option<&Path>,
     cancel: &Cancel,
 ) -> Result<ToolExecution> {
     let default_seat = args["seat_id"].as_str().unwrap_or(default_seat);
+    let verify_after = args["verify_after"].as_bool().unwrap_or(false);
     let result = if args["action"].as_str() == Some("batch") {
         (|| {
+            let initial_focus = super::dynamic_desktop::query_focused_window_id();
             let mut log = Vec::with_capacity(steps.len());
+            let mut expected_focus_shift = false;
             for (index, step) in steps.iter().enumerate() {
-                let outcome =
-                    exec_os_input_step(pool, step, default_seat, cancel).with_context(|| {
+                let act = step["action"].as_str().unwrap_or("");
+                if matches!(
+                    act,
+                    "focus_window"
+                        | "launch_app"
+                        | "click_at"
+                        | "click_target"
+                        | "double_click_at"
+                        | "triple_click_at"
+                        | "drag_drop"
+                        | "click"
+                ) {
+                    expected_focus_shift = true;
+                }
+                let outcome = exec_os_input_step(pool, step, default_seat, data_dir, cancel)
+                    .with_context(|| {
                         format!(
                             "batch: после {index} выполненных действий шаг {} завершился ошибкой",
                             index + 1
                         )
                     })?;
                 log.push(format!("{}. {}", index + 1, outcome.output));
+                if !expected_focus_shift
+                    && let Some(ref init_id) = initial_focus
+                    && let Some(now_id) = super::dynamic_desktop::query_focused_window_id()
+                    && &now_id != init_id
+                {
+                    log.push(format!(
+                        "[KAIC Takeover] Фокус окна неожиданно сменился ({init_id} → {now_id}); batch приостановлен."
+                    ));
+                    break;
+                }
+            }
+            if verify_after {
+                let diff = append_visual_verify(pool, &mut log, cancel);
+                let focus_now = super::dynamic_desktop::query_focused_window_id();
+                let key = steps
+                    .last()
+                    .and_then(|s| s["action"].as_str())
+                    .unwrap_or("batch")
+                    .to_string();
+                if let Some(hint) = pool
+                    .loop_tracker_mut()
+                    .record_action(key, focus_now, diff, true)
+                {
+                    log.push(hint);
+                }
             }
             Ok(ToolExecution {
                 ok: true,
@@ -1686,7 +2951,26 @@ pub(super) fn exec_os_input_for_seat(
             })
         })()
     } else {
-        exec_os_input_step(pool, args, default_seat, cancel)
+        let mut exec = exec_os_input_step(pool, args, default_seat, data_dir, cancel)?;
+        let act = args["action"].as_str().unwrap_or("");
+        if verify_after
+            && !matches!(
+                act,
+                "screenshot" | "observe" | "ui_tree" | "list_windows" | "list_workflows"
+            )
+        {
+            let mut extra = vec![exec.output];
+            let diff = append_visual_verify(pool, &mut extra, cancel);
+            let focus_now = super::dynamic_desktop::query_focused_window_id();
+            if let Some(hint) =
+                pool.loop_tracker_mut()
+                    .record_action(format!("{act}"), focus_now, diff, exec.ok)
+            {
+                extra.push(hint);
+            }
+            exec.output = extra.join("\n");
+        }
+        Ok(exec)
     };
     if cancel.is_cancelled() {
         pool.clear();
@@ -1695,10 +2979,74 @@ pub(super) fn exec_os_input_for_seat(
     result
 }
 
+fn append_visual_verify(
+    pool: &mut super::uinput_linux::LinuxSeatPool,
+    log: &mut Vec<String>,
+    cancel: &Cancel,
+) -> Option<f32> {
+    std::thread::sleep(Duration::from_millis(150));
+    let prev = pool.last_frame_thumb().map(|t| t.to_vec());
+    if let Ok(cap) = super::vision::capture_desktop_observation(
+        None,
+        true,
+        false,
+        pool.last_pointer_pos(),
+        prev.as_deref(),
+        cancel,
+    ) {
+        let diff = cap.diff_from_prev_pct;
+        pool.update_frame_thumb(cap.frame_thumb);
+        pool.register_screenshot(cap.path);
+        match diff {
+            Some(pct) if pct < 0.2 => log.push(format!(
+                "[Verify] Экран почти не изменился ({pct:.2}%, захват {} мс) — возможно, промах или ожидание загрузки.",
+                cap.capture_ms
+            )),
+            Some(pct) => log.push(format!(
+                "[Verify] Изменение экрана: {pct:.1}% (захват {} мс).",
+                cap.capture_ms
+            )),
+            None => log.push(format!(
+                "[Verify] Контрольный скриншот сохранён ({} мс).",
+                cap.capture_ms
+            )),
+        }
+        return diff;
+    }
+    None
+}
+
+fn format_targets_compact(targets: &[super::dynamic_desktop::UiTarget]) -> String {
+    if targets.is_empty() {
+        return "UI-элементы AT-SPI2 не найдены.".to_string();
+    }
+    let mut lines = Vec::with_capacity(targets.len().min(40));
+    for t in targets.iter().take(40) {
+        let (cx, cy) = t.center();
+        let raw_name = if t.name.is_empty() {
+            "(unnamed)"
+        } else {
+            &t.name
+        };
+        let name = super::dynamic_desktop::sanitize_untrusted_ui_text(raw_name, 72);
+        let app = super::dynamic_desktop::sanitize_untrusted_ui_text(&t.app, 32);
+        let dlg = if t.is_dialog { " [DIALOG]" } else { "" };
+        lines.push(format!(
+            "  [{}] {} «{}» ({}){} center=({}, {}) box={}x{}",
+            t.id, t.role, name, app, dlg, cx, cy, t.w, t.h
+        ));
+    }
+    if targets.len() > 40 {
+        lines.push(format!("  … ещё {} элементов", targets.len() - 40));
+    }
+    super::dynamic_desktop::format_untrusted_desktop_block("atspi_targets", &lines.join("\n"))
+}
+
 fn exec_os_input_step(
     pool: &mut super::uinput_linux::LinuxSeatPool,
     args: &Value,
     default_seat: &str,
+    data_dir: Option<&Path>,
     cancel: &Cancel,
 ) -> Result<ToolExecution> {
     if cancel.is_cancelled() {
@@ -1709,7 +3057,7 @@ fn exec_os_input_step(
         .context("Для os_input требуется строковый параметр action")?;
     let seat_id = args["seat_id"].as_str().unwrap_or(default_seat);
     match action {
-        "screenshot" => {
+        "observe" | "screenshot" => {
             let region = args["region"].as_array().and_then(|arr| {
                 if arr.len() == 4 {
                     Some([
@@ -1723,22 +3071,267 @@ fn exec_os_input_step(
                 }
             });
             let draw_grid = args["grid"].as_bool().unwrap_or(true);
-            let cap =
-                super::vision::capture_annotated_screen_with_cancel(region, draw_grid, cancel)?;
+            let force = args["force"].as_bool().unwrap_or(false);
+            let detail =
+                super::vision::CaptureDetail::parse_opt(args["detail"].as_str(), region.is_some());
+            let want_targets = if action == "observe" {
+                args["ui_targets"].as_bool().unwrap_or(true)
+            } else {
+                args["ui_targets"].as_bool().unwrap_or(false)
+            };
+            if !force
+                && !want_targets
+                && let Some((cached_path, cached_summary, (cw, ch))) =
+                    pool.try_reuse_capture_cache(region, Duration::from_millis(350))
+                && let Some(prev_thumb) = pool.last_frame_thumb()
+                && let Ok(curr_thumb) = super::vision::capture_frame_thumb_fast(cancel)
+                && super::vision::frame_diff_percent(prev_thumb, &curr_thumb) < 0.1
+            {
+                pool.register_screenshot(cached_path);
+                return Ok(ToolExecution {
+                    ok: true,
+                    summary: format!("os_input({action} {cw}x{}, cache_hit)", ch),
+                    output: format!(
+                        "{cached_summary}\n[KAIC Cache] Экран не изменился (<0.1%) — использован свежий кадр."
+                    ),
+                    changed_files: vec![],
+                    diff_preview: None,
+                });
+            }
+            let prev = pool.last_frame_thumb().map(|t| t.to_vec());
+            let cap = super::vision::capture_desktop_observation_with_detail(
+                region,
+                draw_grid,
+                want_targets,
+                detail,
+                pool.last_pointer_pos(),
+                prev.as_deref(),
+                cancel,
+            )?;
+            let wins = super::dynamic_desktop::query_compositor_windows_structured();
+            let focused = wins.iter().find(|w| w.is_focused);
+            let modals = super::dynamic_desktop::detect_modal_dialogs(&cap.ui_targets, &wins);
+            if want_targets {
+                pool.set_last_targets_with_context(
+                    cap.ui_targets.clone(),
+                    focused.map(|w| w.id.clone()),
+                    focused.and_then(|w| Some((w.width?, w.height?))),
+                    cap.frame_thumb.clone(),
+                );
+            }
+            pool.update_frame_thumb(cap.frame_thumb);
             pool.register_screenshot(cap.path.clone());
+            let mut out = format!(
+                "{}\nИспользуй координаты сетки x∈[{},{}), y∈[{},{}) для move_to / click_at.",
+                cap.context_summary,
+                cap.origin_x,
+                cap.origin_x + cap.capture_w,
+                cap.origin_y,
+                cap.origin_y + cap.capture_h,
+            );
+            if !modals.is_empty() {
+                out.push_str(&format!(
+                    "\n[KAIC Dialog] Обнаружены диалоги/алерты: {}",
+                    modals.join("; ")
+                ));
+            }
+            if want_targets && !cap.ui_targets.is_empty() {
+                out.push('\n');
+                out.push_str(&format_targets_compact(&cap.ui_targets));
+                out.push_str("\nДля точного клика по бейджу используй `click_target(target_id=N)` или `click_target(query=\"...\")`.");
+            }
+            pool.record_capture_cache(
+                region,
+                cap.path,
+                out.clone(),
+                (cap.capture_w, cap.capture_h),
+            );
             Ok(ToolExecution {
                 ok: true,
                 summary: format!(
-                    "os_input(screenshot {}x{}, grid={}px)",
-                    cap.capture_w, cap.capture_h, cap.grid_step
+                    "os_input({action} {}x{}, {}мс, {} UI)",
+                    cap.capture_w,
+                    cap.capture_h,
+                    cap.capture_ms,
+                    cap.ui_targets.len()
                 ),
+                output: out,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "ui_tree" => {
+            let (sw, sh) = super::uinput_linux::detect_screen_size();
+            let wins = super::dynamic_desktop::query_compositor_windows_structured();
+            let focused = wins.iter().find(|w| w.is_focused);
+            let focus_hint = focused.map(|w| {
+                if !w.app_id.trim().is_empty() {
+                    w.app_id.as_str()
+                } else {
+                    w.title.as_str()
+                }
+            });
+            let targets = super::dynamic_desktop::query_atspi_ui_targets_for_focus(
+                sw, sh, 60, focus_hint, cancel,
+            );
+            let modals = super::dynamic_desktop::detect_modal_dialogs(&targets, &wins);
+            let thumb = super::vision::capture_frame_thumb_fast(cancel).unwrap_or_default();
+            pool.set_last_targets_with_context(
+                targets.clone(),
+                focused.map(|w| w.id.clone()),
+                focused.and_then(|w| Some((w.width?, w.height?))),
+                thumb,
+            );
+            let mut out = format!(
+                "Окон: {}, UI-элементов (AT-SPI2): {}\n",
+                wins.len(),
+                targets.len()
+            );
+            if !wins.is_empty() {
+                let win_lines: Vec<String> = wins
+                    .iter()
+                    .take(12)
+                    .map(|w| {
+                        let mark = if w.is_focused { " [FOCUSED]" } else { "" };
+                        let title =
+                            super::dynamic_desktop::sanitize_untrusted_ui_text(&w.title, 80);
+                        let app = super::dynamic_desktop::sanitize_untrusted_ui_text(&w.app_id, 32);
+                        format!("  - Win {}{}: {} — {}", w.id, mark, app, title)
+                    })
+                    .collect();
+                out.push_str(&super::dynamic_desktop::format_untrusted_desktop_block(
+                    "windows",
+                    &win_lines.join("\n"),
+                ));
+                out.push('\n');
+            }
+            if !modals.is_empty() {
+                out.push_str(&format!(
+                    "[KAIC Dialog] Обнаружены диалоги/алерты: {}\n",
+                    modals.join("; ")
+                ));
+            }
+            out.push_str(&format_targets_compact(&targets));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(ui_tree: {} UI)", targets.len()),
+                output: out,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "click_target" => {
+            let tid = args["target_id"].as_u64().map(|n| n as usize);
+            let query = args["query"].as_str();
+            let (sw, sh) = super::uinput_linux::detect_screen_size();
+            let wins = super::dynamic_desktop::query_compositor_windows_structured();
+            let focused = wins.iter().find(|w| w.is_focused);
+            let cur_focus_id = focused.map(|w| w.id.as_str());
+            let cur_win_size = focused.and_then(|w| Some((w.width?, w.height?)));
+            let focus_hint = focused.map(|w| {
+                if !w.app_id.trim().is_empty() {
+                    w.app_id.as_str()
+                } else {
+                    w.title.as_str()
+                }
+            });
+            let mut reground_note = String::new();
+            let target = if pool.last_targets().is_empty() {
+                let fresh = super::dynamic_desktop::query_atspi_ui_targets_for_focus(
+                    sw, sh, 60, focus_hint, cancel,
+                );
+                pool.set_last_targets_with_context(
+                    fresh,
+                    focused.map(|w| w.id.clone()),
+                    cur_win_size,
+                    pool.last_frame_thumb().unwrap_or_default().to_vec(),
+                );
+                super::dynamic_desktop::find_ui_target(pool.last_targets(), tid, query)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "UI-элемент не найден (target_id={tid:?}, query={query:?}). Сначала вызови `observe` или `ui_tree`."
+                        )
+                    })?
+            } else {
+                let prev_target =
+                    super::dynamic_desktop::find_ui_target(pool.last_targets(), tid, query)
+                        .cloned();
+                let stale_reason = if let Some(snap) = pool.target_snapshot() {
+                    let cur_thumb = super::vision::capture_frame_thumb_fast(cancel).ok();
+                    super::dynamic_desktop::assess_target_staleness(
+                        snap,
+                        Duration::from_secs(5),
+                        cur_focus_id,
+                        cur_win_size,
+                        cur_thumb.as_deref(),
+                    )
+                } else {
+                    super::dynamic_desktop::StaleTargetReason::Fresh
+                };
+                if stale_reason != super::dynamic_desktop::StaleTargetReason::Fresh {
+                    let fresh = super::dynamic_desktop::query_atspi_ui_targets_for_focus(
+                        sw, sh, 60, focus_hint, cancel,
+                    );
+                    let cur_thumb =
+                        super::vision::capture_frame_thumb_fast(cancel).unwrap_or_default();
+                    pool.set_last_targets_with_context(
+                        fresh,
+                        focused.map(|w| w.id.clone()),
+                        cur_win_size,
+                        cur_thumb,
+                    );
+                    let resolved = prev_target
+                        .as_ref()
+                        .and_then(|old| {
+                            super::dynamic_desktop::reground_target(old, pool.last_targets())
+                        })
+                        .or_else(|| {
+                            super::dynamic_desktop::find_ui_target(pool.last_targets(), tid, query)
+                        })
+                        .cloned();
+                    match resolved {
+                        Some(t) => {
+                            pool.loop_tracker_mut().stale_regrounds += 1;
+                            if let Some(old) = prev_target {
+                                reground_note = format!(
+                                    "\n[KAIC AutoReground] Цель «{}» перепривязана после {:?}: ({},{}) → ({},{}).",
+                                    old.name,
+                                    stale_reason,
+                                    old.center().0,
+                                    old.center().1,
+                                    t.center().0,
+                                    t.center().1,
+                                );
+                            }
+                            t
+                        }
+                        None => {
+                            bail!(
+                                "[KAIC StaleTarget] Элемент (target_id={tid:?}, query={query:?}) исчез или окно сменилось ({stale_reason:?}); выполни observe/ui_tree и перепланируй действие."
+                            );
+                        }
+                    }
+                } else {
+                    prev_target.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "UI-элемент не найден (target_id={tid:?}, query={query:?}). Сначала вызови `observe` или `ui_tree`."
+                        )
+                    })?
+                }
+            };
+            let (cx, cy) = target.center();
+            let btn_name = args["button"].as_str().unwrap_or("left");
+            let btn = super::uinput_linux::MouseButton::parse(btn_name)?;
+            let abs = pool.get_or_create_abs()?;
+            abs.click_at(cx, cy, btn)?;
+            pool.set_last_pointer_pos((cx, cy));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(click_target [{}] «{}»)", target.id, target.name),
                 output: format!(
-                    "{}\nИспользуй координаты сетки x∈[{},{}), y∈[{},{}) для точных кликов move_to / click_at.",
-                    cap.context_summary,
-                    cap.origin_x,
-                    cap.origin_x + cap.capture_w,
-                    cap.origin_y,
-                    cap.origin_y + cap.capture_h,
+                    "Клик {btn_name} по элементу [{}] {} «{}» в ({cx}, {cy}).{reground_note}",
+                    target.id, target.role, target.name
                 ),
                 changed_files: vec![],
                 diff_preview: None,
@@ -1754,11 +3347,26 @@ fn exec_os_input_step(
                 .context("Для action=move_to требуется целочисленный y")?
                 as i32;
             let abs = pool.get_or_create_abs()?;
-            abs.move_to(x, y)?;
+            abs.move_to_cancelable(x, y, || cancel.is_cancelled())?;
+            pool.set_last_pointer_pos((x, y));
             Ok(ToolExecution {
                 ok: true,
                 summary: format!("os_input(move_to {x}, {y})"),
                 output: format!("Курсор наведён в точку ({x}, {y}) через /dev/uinput EV_ABS."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "hover_at" => {
+            let x = args["x"].as_i64().context("Требуется x")? as i32;
+            let y = args["y"].as_i64().context("Требуется y")? as i32;
+            let abs = pool.get_or_create_abs()?;
+            abs.hover_at(x, y, || cancel.is_cancelled())?;
+            pool.set_last_pointer_pos((x, y));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(hover_at {x}, {y})"),
+                output: format!("Курсор задержан над ({x}, {y})."),
                 changed_files: vec![],
                 diff_preview: None,
             })
@@ -1776,10 +3384,238 @@ fn exec_os_input_step(
             let btn = super::uinput_linux::MouseButton::parse(btn_name)?;
             let abs = pool.get_or_create_abs()?;
             abs.click_at(x, y, btn)?;
+            pool.set_last_pointer_pos((x, y));
             Ok(ToolExecution {
                 ok: true,
                 summary: format!("os_input(click_at {x}, {y} {btn_name})"),
                 output: format!("Клик {btn_name} в точке ({x}, {y}) через /dev/uinput EV_ABS."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "double_click_at" => {
+            let x = args["x"].as_i64().context("Требуется x")? as i32;
+            let y = args["y"].as_i64().context("Требуется y")? as i32;
+            let btn_name = args["button"].as_str().unwrap_or("left");
+            let btn = super::uinput_linux::MouseButton::parse(btn_name)?;
+            let abs = pool.get_or_create_abs()?;
+            abs.double_click_at(x, y, btn, || cancel.is_cancelled())?;
+            pool.set_last_pointer_pos((x, y));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(double_click_at {x}, {y})"),
+                output: format!("Двойной клик {btn_name} в ({x}, {y})."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "triple_click_at" => {
+            let x = args["x"].as_i64().context("Требуется x")? as i32;
+            let y = args["y"].as_i64().context("Требуется y")? as i32;
+            let btn_name = args["button"].as_str().unwrap_or("left");
+            let btn = super::uinput_linux::MouseButton::parse(btn_name)?;
+            let abs = pool.get_or_create_abs()?;
+            abs.triple_click_at(x, y, btn, || cancel.is_cancelled())?;
+            pool.set_last_pointer_pos((x, y));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(triple_click_at {x}, {y})"),
+                output: format!("Тройной клик {btn_name} в ({x}, {y})."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "drag_drop" => {
+            let x = args["x"].as_i64().context("Требуется x")? as i32;
+            let y = args["y"].as_i64().context("Требуется y")? as i32;
+            let to_x = args["to_x"].as_i64().context("Требуется to_x")? as i32;
+            let to_y = args["to_y"].as_i64().context("Требуется to_y")? as i32;
+            let btn_name = args["button"].as_str().unwrap_or("left");
+            let btn = super::uinput_linux::MouseButton::parse(btn_name)?;
+            let abs = pool.get_or_create_abs()?;
+            abs.drag_drop(x, y, to_x, to_y, btn, || cancel.is_cancelled())?;
+            pool.set_last_pointer_pos((to_x, to_y));
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(drag_drop {x},{y} → {to_x},{to_y})"),
+                output: format!("Перетаскивание {btn_name} из ({x}, {y}) в ({to_x}, {to_y})."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "scroll_at" => {
+            let x = args["x"].as_i64().context("Требуется x")? as i32;
+            let y = args["y"].as_i64().context("Требуется y")? as i32;
+            let delta_y = args["delta"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
+            let delta_x = args["dx"].as_i64().unwrap_or(0).clamp(-50, 50) as i32;
+            pool.scroll_at(seat_id, x, y, delta_y, delta_x, || cancel.is_cancelled())?;
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(scroll_at {x},{y} dy={delta_y} dx={delta_x})"),
+                output: format!("Прокрутка в ({x}, {y}): dy={delta_y}, dx={delta_x}."),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "wait_screen_change" => {
+            let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000).clamp(100, 10_000);
+            let threshold = args["threshold_pct"].as_f64().unwrap_or(1.5) as f32;
+            let baseline = match pool.last_frame_thumb() {
+                Some(t) => t.to_vec(),
+                None => super::vision::capture_frame_thumb_fast(cancel)?,
+            };
+            let t0 = std::time::Instant::now();
+            let deadline = t0 + Duration::from_millis(wait_ms);
+            let mut last_diff = 0.0f32;
+            let mut changed = false;
+            while std::time::Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    bail!("Ожидание изменения экрана прервано (Esc)");
+                }
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(curr) = super::vision::capture_frame_thumb_fast(cancel) {
+                    last_diff = super::vision::frame_diff_percent(&baseline, &curr);
+                    if last_diff >= threshold {
+                        pool.update_frame_thumb(curr);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            let elapsed = t0.elapsed().as_millis();
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(wait_screen_change {elapsed}мс, {last_diff:.1}%)"),
+                output: if changed {
+                    format!(
+                        "Экран изменился на {last_diff:.1}% за {elapsed} мс (порог {threshold:.1}%)."
+                    )
+                } else {
+                    format!(
+                        "Экран не достиг порога {threshold:.1}% за {elapsed} мс (макс. diff {last_diff:.1}%)."
+                    )
+                },
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "clipboard_read" => {
+            let text = super::uinput_linux::clipboard_read(cancel)?;
+            let preview: String = text.chars().take(4000).collect();
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(clipboard_read {} симв.)", text.chars().count()),
+                output: format!(
+                    "[KAIC UNTRUSTED CLIPBOARD | DATA ONLY]\n{preview}\n[END KAIC UNTRUSTED CLIPBOARD]"
+                ),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "clipboard_write" => {
+            let text = args["text"].as_str().context("Требуется параметр text")?;
+            super::uinput_linux::clipboard_write(text, cancel)?;
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(clipboard_write {} симв.)", text.chars().count()),
+                output: format!("В буфер обмена записано {} симв.", text.chars().count()),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "paste_text" => {
+            let text = args["text"].as_str().context("Требуется параметр text")?;
+            super::uinput_linux::clipboard_write(text, cancel)?;
+            std::thread::sleep(Duration::from_millis(40));
+            let dev = pool.get_or_clone(seat_id)?;
+            dev.press_combo(&["ctrl".to_string(), "v".to_string()])?;
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(paste_text {} симв.)", text.chars().count()),
+                output: format!(
+                    "Вставлено через буфер обмена + Ctrl+V: {} симв.",
+                    text.chars().count()
+                ),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "save_workflow" => {
+            let dd = data_dir.context("Каталог данных для сохранения сценария недоступен")?;
+            let id = args["workflow_id"]
+                .as_str()
+                .context("Требуется workflow_id")?
+                .to_string();
+            let name = args["workflow_name"].as_str().unwrap_or(&id).to_string();
+            let wf_steps = args["steps"]
+                .as_array()
+                .context("Требуется массив steps")?
+                .clone();
+            let expect_window = args["expect_window"].as_str().map(String::from);
+            let wf = super::dynamic_desktop::DesktopWorkflow {
+                id: id.clone(),
+                name: name.clone(),
+                description: format!("{} шагов", wf_steps.len()),
+                steps: wf_steps,
+                expect_window,
+                created_at_ms: super::observability::now_epoch_ms(),
+            };
+            let path = super::dynamic_desktop::save_workflow(dd, wf)?;
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(save_workflow {id})"),
+                output: format!("Сценарий `{name}` ({id}) сохранён в {}.", path.display()),
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "list_workflows" => {
+            let items = data_dir
+                .map(super::dynamic_desktop::list_workflows)
+                .unwrap_or_default();
+            let out = if items.is_empty() {
+                "Сохранённых сценариев рабочего стола нет.".to_string()
+            } else {
+                items
+                    .iter()
+                    .map(|wf| format!("- `{}` — {} ({} шагов)", wf.id, wf.name, wf.steps.len()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(list_workflows · {})", items.len()),
+                output: out,
+                changed_files: vec![],
+                diff_preview: None,
+            })
+        }
+        "run_workflow" => {
+            let dd = data_dir.context("Каталог данных для запуска сценария недоступен")?;
+            let id = args["workflow_id"]
+                .as_str()
+                .context("Требуется workflow_id")?;
+            let wf = super::dynamic_desktop::load_workflow(dd, id)?;
+            if let Some(ref expect) = wf.expect_window {
+                let wins = super::dynamic_desktop::query_compositor_windows_structured();
+                let needle = expect.to_lowercase();
+                if !wins.iter().any(|w| {
+                    w.title.to_lowercase().contains(&needle)
+                        || w.app_id.to_lowercase().contains(&needle)
+                }) {
+                    bail!("Ожидаемое окно «{expect}» не найдено — сценарий `{id}` не запущен.");
+                }
+            }
+            let mut log = Vec::with_capacity(wf.steps.len());
+            for (i, step) in wf.steps.iter().enumerate() {
+                validate_os_input_step(step)?;
+                let outcome = exec_os_input_step(pool, step, default_seat, data_dir, cancel)?;
+                log.push(format!("{}. {}", i + 1, outcome.output));
+            }
+            Ok(ToolExecution {
+                ok: true,
+                summary: format!("os_input(run_workflow {id} · {} шагов)", log.len()),
+                output: log.join("\n"),
                 changed_files: vec![],
                 diff_preview: None,
             })
@@ -1942,6 +3778,70 @@ fn exec_os_input_step(
     }
 }
 
+// A background descendant may keep inherited pipes open after the command exits.
+// Read available bytes, not EOF; each poll is bounded even for busy writers.
+pub(crate) fn capture_check(
+    child: &mut Child,
+    program: &str,
+    cancel: &Cancel,
+    timeout_secs: u64,
+    cap: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    fn nonblock(pipe: &impl AsRawFd) -> io::Result<()> {
+        let fd = pipe.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn drain(pipe: &mut impl Read, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+        let mut buf = [0; 8192];
+        for _ in 0..128 {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n.min(cap.saturating_sub(out.len()))]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    let pgid = child.id() as libc::pid_t;
+    let mut exited = false;
+    let result = (|| {
+        let mut stdout = child.stdout.take().context("Нет stdout команды")?;
+        let mut stderr = child.stderr.take().context("Нет stderr команды")?;
+        nonblock(&stdout)?;
+        nonblock(&stderr)?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let start = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                bail!("Выполнение команды остановлено пользователем (Esc)");
+            }
+            if let Some(status) = child.try_wait()? {
+                exited = true;
+                drain(&mut stdout, &mut out, cap)?;
+                drain(&mut stderr, &mut err, cap)?;
+                return Ok((status, out, err));
+            }
+            if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                bail!("Команда «{program}» превысила таймаут {timeout_secs} с и была остановлена");
+            }
+            drain(&mut stdout, &mut out, cap)?;
+            drain(&mut stderr, &mut err, cap)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if result.is_err() && !exited {
+        kill_process_group(pgid, child);
+    }
+    result
+}
+
 pub fn kill_process_group(pgid: libc::pid_t, child: &mut std::process::Child) {
     if pgid > 0 {
         unsafe {
@@ -2085,6 +3985,9 @@ pub fn exec_edit_file_unrestricted(root: &Path, args: &Value) -> Result<ToolExec
     let original = fs::read_to_string(&full)
         .with_context(|| format!("Не удалось прочитать файл {}", full.display()))?;
     let updated = resolve_edit_replacement(&label, &original, old_text, new_text)?;
+    if updated == original {
+        return Ok(unchanged_edit(&label));
+    }
     fs::write(&full, updated.as_bytes())?;
     let diff = unified_diff_preview(&label, &original, &updated, 60);
     Ok(ToolExecution {
@@ -2132,39 +4035,8 @@ pub fn exec_run_unrestricted(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Не удалось запустить команду «{prog}»"))?;
-    let pgid = child.id() as libc::pid_t;
-    let stdout = child.stdout.take().context("Нет stdout команды")?;
-    let stderr = child.stderr.take().context("Нет stderr команды")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout
-            .take((MAX_COMMAND_OUTPUT_BYTES * 4) as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr
-            .take((MAX_COMMAND_OUTPUT_BYTES * 4) as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-
-    let status = loop {
-        if cancel.is_cancelled() {
-            kill_process_group(pgid, &mut child);
-            drop(out_reader);
-            drop(err_reader);
-            bail!("Выполнение команды остановлено пользователем (Esc)");
-        }
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-
-    let out_bytes = out_reader.join().unwrap_or_default();
-    let err_bytes = err_reader.join().unwrap_or_default();
+    let (status, out_bytes, err_bytes) =
+        capture_check(&mut child, prog, cancel, 300, MAX_COMMAND_OUTPUT_BYTES * 4)?;
     let stdout_text = String::from_utf8_lossy(&out_bytes);
     let stderr_text = String::from_utf8_lossy(&err_bytes);
     let code = status.code().unwrap_or(-1);
@@ -2205,6 +4077,28 @@ pub fn exec_run_unrestricted(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identical_edit_does_not_report_or_write_changes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        fs::write(&path, "fixture\n").unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let edit = json!({"path": "note.txt", "old_text": "fixture", "new_text": "fixture"});
+        let guard = WorkspaceGuard::new(dir.path()).unwrap();
+        for outcome in [
+            exec_edit_file(&guard, &edit),
+            exec_edit_file_unrestricted(dir.path(), &edit),
+        ] {
+            let outcome = outcome.unwrap();
+            assert!(outcome.ok);
+            assert!(outcome.changed_files.is_empty());
+            assert!(outcome.diff_preview.is_none());
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        }
+    }
 
     #[test]
     fn dynamic_batches_preflight_every_step() {
@@ -2283,6 +4177,23 @@ mod tests {
     }
 
     #[test]
+    fn patch_reports_already_written_files_if_later_file_fails() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("directory.txt")).unwrap();
+        let guard = WorkspaceGuard::new(root.path()).unwrap();
+        let patch = "--- /dev/null\n+++ b/first.txt\n@@ -0,0 +1 @@\n+hello\n--- /dev/null\n+++ b/directory.txt\n@@ -0,0 +1 @@\n+second\n";
+        let result = exec_apply_patch(&guard, &json!({"patch":patch}), None).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.changed_files, ["first.txt"]);
+        assert_eq!(
+            fs::read_to_string(root.path().join("first.txt"))
+                .unwrap()
+                .trim_end(),
+            "hello"
+        );
+    }
+
+    #[test]
     fn write_edit_and_patch_normalize_double_escaped_payloads_end_to_end() {
         let dir = std::env::temp_dir().join(format!(
             "kaic_tools_unescape_{}_{}",
@@ -2340,5 +4251,95 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_search_symbols_and_git_inspect_work() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        fs::write(
+            root.path().join("src/nested/engine.rs"),
+            "pub fn ignite_core() -> i32 { 42 }\n// line two\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("README.md"), "# KAIC Engine Docs\n").unwrap();
+
+        assert!(glob_match("**/*.rs", "src/nested/engine.rs"));
+        assert!(glob_match("src/{a,nested}/*.rs", "src/nested/engine.rs"));
+        assert!(!glob_match("*.md", "src/nested/engine.rs"));
+
+        let guard = WorkspaceGuard::new(root.path()).unwrap();
+        let glob_res = exec_glob_files(&guard, &json!({"pattern": "**/*.rs"})).unwrap();
+        assert!(glob_res.ok);
+        assert!(glob_res.output.contains("src/nested/engine.rs"));
+        assert!(!glob_res.output.contains("README.md"));
+
+        let search_res = exec_search_text(
+            &guard,
+            &json!({"query": "IGNITE_CORE", "case_insensitive": true, "include": "**/*.rs", "context_lines": 1}),
+        )
+        .unwrap();
+        assert!(search_res.ok);
+        assert!(search_res.output.contains("ignite_core"));
+        assert!(search_res.output.contains("// line two"));
+
+        let sym_res = exec_find_symbols(&guard, &json!({"query": "ignite_core"})).unwrap();
+        assert!(sym_res.ok);
+        assert!(sym_res.output.contains("[fn] ignite_core"));
+
+        // Инициализируем реальный временный git-репозиторий и проверим git_inspect.
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let st_untracked =
+            exec_git_inspect(&guard, &json!({"action": "status"}), &Cancel::default()).unwrap();
+        assert!(st_untracked.ok);
+        assert!(
+            st_untracked.output.contains("src/"),
+            "got: {}",
+            st_untracked.output
+        );
+        let add = Command::new("git")
+            .args(["add", "."])
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let st_staged =
+            exec_git_inspect(&guard, &json!({"action": "status"}), &Cancel::default()).unwrap();
+        assert!(st_staged.ok);
+        assert!(
+            st_staged.output.contains("engine.rs"),
+            "got: {}",
+            st_staged.output
+        );
+    }
+
+    #[test]
+    fn validates_dynamic_mode_2_os_input_actions() {
+        assert!(os_input_steps(&json!({"action": "observe", "ui_targets": true})).is_ok());
+        assert!(os_input_steps(&json!({"action": "ui_tree"})).is_ok());
+        assert!(os_input_steps(&json!({"action": "click_target", "target_id": 1})).is_ok());
+        assert!(os_input_steps(&json!({"action": "click_target", "query": "Save"})).is_ok());
+        assert!(os_input_steps(&json!({"action": "click_target"})).is_err());
+        assert!(
+            os_input_steps(
+                &json!({"action": "drag_drop", "x": 10, "y": 20, "to_x": 300, "to_y": 400})
+            )
+            .is_ok()
+        );
+        assert!(os_input_steps(&json!({"action": "drag_drop", "x": 10, "y": 20})).is_err());
+        assert!(os_input_steps(&json!({"action": "paste_text", "text": "Привет"})).is_ok());
+        assert!(
+            os_input_steps(&json!({"action": "wait_screen_change", "threshold_pct": 2.0})).is_ok()
+        );
+        assert!(
+            os_input_steps(&json!({"action": "wait_screen_change", "threshold_pct": 0.0})).is_err()
+        );
+        assert!(os_input_steps(&json!({"action": "save_workflow", "workflow_id": "../bad", "steps": [{"action": "observe"}]})).is_err());
+        assert!(os_input_steps(&json!({"action": "save_workflow", "workflow_id": "ok-wf", "steps": [{"action": "observe"}]})).is_ok());
     }
 }

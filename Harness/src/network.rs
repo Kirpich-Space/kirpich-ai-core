@@ -51,17 +51,30 @@ pub fn client() -> Result<Client> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(600))
+        .read_timeout(Duration::from_secs(300))
         .build()?)
 }
 #[derive(Clone, Default)]
-pub struct Cancel(pub Arc<AtomicBool>);
+pub struct Cancel(pub Arc<AtomicBool>, Option<std::time::Instant>);
 impl Cancel {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) || self.1.is_some_and(|at| std::time::Instant::now() >= at)
+    }
+    pub(crate) fn with_deadline(&self, deadline: Option<std::time::Instant>) -> Self {
+        let effective = match (self.1, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self(self.0.clone(), effective)
+    }
+    pub(crate) fn without_deadline(&self) -> Self {
+        Self(self.0.clone(), None)
+    }
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.1
     }
     pub async fn cancelled(&self) {
         while !self.is_cancelled() {

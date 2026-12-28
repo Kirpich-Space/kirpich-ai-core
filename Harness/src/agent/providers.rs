@@ -48,6 +48,7 @@ pub enum ProviderKind {
     OllamaLocal,
     OpenAiCompat,
     AnthropicApi,
+    GeminiApi,
     CodexCli,
     ClaudeCli,
     AgyCli,
@@ -60,6 +61,7 @@ impl ProviderKind {
             Self::OllamaLocal => "Ollama локально (loopback)",
             Self::OpenAiCompat => "OpenAI-совместимый API",
             Self::AnthropicApi => "Anthropic Messages API",
+            Self::GeminiApi => "Google Gemini API (нативный)",
             Self::CodexCli => "Codex CLI (подписка)",
             Self::ClaudeCli => "Claude Code CLI (подписка)",
             Self::AgyCli => "Antigravity CLI / agy (подписка)",
@@ -72,6 +74,7 @@ impl ProviderKind {
             Self::OllamaLocal => "Ollama local (loopback)",
             Self::OpenAiCompat => "OpenAI-compatible API",
             Self::AnthropicApi => "Anthropic Messages API",
+            Self::GeminiApi => "Google Gemini API (native)",
             Self::CodexCli => "Codex CLI (subscription)",
             Self::ClaudeCli => "Claude Code CLI (subscription)",
             Self::AgyCli => "Antigravity CLI / agy (subscription)",
@@ -84,6 +87,7 @@ impl ProviderKind {
             Self::OllamaLocal => "ollama",
             Self::OpenAiCompat => "openai",
             Self::AnthropicApi => "anthropic",
+            Self::GeminiApi => "gemini",
             Self::CodexCli => "codex",
             Self::ClaudeCli => "claude",
             Self::AgyCli => "agy",
@@ -92,12 +96,34 @@ impl ProviderKind {
 
     pub fn execution_origin(self) -> ExecutionOrigin {
         match self {
-            Self::LocalLlama | Self::OllamaLocal | Self::OpenAiCompat | Self::AnthropicApi => {
-                ExecutionOrigin::KaicNativeAgent
-            }
+            Self::LocalLlama
+            | Self::OllamaLocal
+            | Self::OpenAiCompat
+            | Self::AnthropicApi
+            | Self::GeminiApi => ExecutionOrigin::KaicNativeAgent,
             Self::CodexCli | Self::ClaudeCli | Self::AgyCli => {
                 ExecutionOrigin::ExternallyManagedCli
             }
+        }
+    }
+
+    pub fn is_model_api(self) -> bool {
+        matches!(
+            self,
+            Self::LocalLlama
+                | Self::OllamaLocal
+                | Self::OpenAiCompat
+                | Self::AnthropicApi
+                | Self::GeminiApi
+        )
+    }
+
+    pub fn subscription_binary(self) -> Option<&'static str> {
+        match self {
+            Self::CodexCli => Some("codex"),
+            Self::ClaudeCli => Some("claude"),
+            Self::AgyCli => Some("agy"),
+            _ => None,
         }
     }
 
@@ -111,11 +137,12 @@ impl ProviderKind {
             "ollama" | "ollama_local" => Ok(Self::OllamaLocal),
             "openai" | "openai-compat" | "openai_compat" | "lmstudio" => Ok(Self::OpenAiCompat),
             "anthropic" | "anthropic-api" | "anthropic_api" => Ok(Self::AnthropicApi),
+            "gemini_api" | "gemini-api" | "gemini-native" | "google-native" => Ok(Self::GeminiApi),
             "codex" | "codex_cli" => Ok(Self::CodexCli),
             "claude" | "claude_cli" => Ok(Self::ClaudeCli),
             "agy" | "antigravity" | "agy_cli" => Ok(Self::AgyCli),
             other => bail!(
-                "Неизвестный провайдер: {other} (поддерживаются: local, ollama, openai, anthropic, codex, claude, agy)"
+                "Неизвестный провайдер: {other} (поддерживаются: local, ollama, openai, anthropic, gemini-native, codex, claude, agy)"
             ),
         }
     }
@@ -174,7 +201,60 @@ pub struct ProviderCapabilities {
     pub approval_granularity: ApprovalGranularity,
     pub linux_status: FeatureStatus,
     pub freebsd_status: FeatureStatus,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub context_window_tokens: usize,
+    #[serde(default)]
+    pub structured_output: bool,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub reasoning_controls: bool,
+    #[serde(default)]
+    pub modalities: Vec<String>,
     pub notes: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CapabilityRequirements {
+    pub local_only: bool,
+    pub needs_tools: bool,
+    pub needs_vision: bool,
+    pub needs_structured_output: bool,
+    pub min_context_tokens: usize,
+}
+
+/// Подбирает доступных провайдеров под требования задачи; при `local_only = true`
+/// строго исключает облачные и внешние CLI-провайдеры.
+pub fn select_capable_providers(
+    caps: &[ProviderCapabilities],
+    req: &CapabilityRequirements,
+) -> Vec<ProviderKind> {
+    caps.iter()
+        .filter(|c| {
+            if !c.available {
+                return false;
+            }
+            if req.local_only && !c.is_local {
+                return false;
+            }
+            if req.needs_tools && !c.tool_calling {
+                return false;
+            }
+            if req.needs_vision && !c.vision {
+                return false;
+            }
+            if req.needs_structured_output && !c.structured_output {
+                return false;
+            }
+            if req.min_context_tokens > 0 && c.context_window_tokens < req.min_context_tokens {
+                return false;
+            }
+            true
+        })
+        .map(|c| c.provider)
+        .collect()
 }
 
 pub fn find_in_path(binary: &str) -> Option<PathBuf> {
@@ -209,6 +289,10 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
     let anthropic_key_set = std::env::var_os("ANTHROPIC_API_KEY")
         .or_else(|| std::env::var_os("KAIC_ANTHROPIC_API_KEY"))
         .is_some_and(|v| !v.is_empty());
+    let gemini_key_set = std::env::var_os("GEMINI_API_KEY")
+        .or_else(|| std::env::var_os("GOOGLE_API_KEY"))
+        .or_else(|| std::env::var_os("KAIC_GEMINI_API_KEY"))
+        .is_some_and(|v| !v.is_empty());
     let codex_found = find_in_path("codex");
     let claude_found = find_in_path("claude");
     let agy_found = find_in_path("agy");
@@ -232,6 +316,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
             approval_granularity: ApprovalGranularity::PerAction,
             linux_status: FeatureStatus::Implemented,
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: true,
+            context_window_tokens: 32_768,
+            structured_output: true,
+            vision: true,
+            reasoning_controls: true,
+            modalities: vec!["text".into(), "image".into()],
             notes: "Нативный runtime KAIC через loopback llama-server (SSE + GBNF/fallback парсер). FreeBSD не проверена."
                 .into(),
         },
@@ -249,6 +339,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
             approval_granularity: ApprovalGranularity::PerAction,
             linux_status: FeatureStatus::Implemented,
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: true,
+            context_window_tokens: 32_768,
+            structured_output: true,
+            vision: true,
+            reasoning_controls: false,
+            modalities: vec!["text".into(), "image".into()],
             notes: if ollama_listening {
                 "Обнаружен локальный демон Ollama на 127.0.0.1:11434; нативный цикл KAIC работает поверх /api/chat (без отправки в облако)."
             } else {
@@ -270,6 +366,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
             approval_granularity: ApprovalGranularity::PerAction,
             linux_status: FeatureStatus::Implemented,
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 128_000,
+            structured_output: true,
+            vision: true,
+            reasoning_controls: true,
+            modalities: vec!["text".into(), "image".into()],
             notes: if openai_key_set {
                 "Нативный цикл KAIC через /v1/chat/completions; API-ключ задан в env. Удалённые URL требуют HTTPS и явного согласия."
             } else {
@@ -291,10 +393,43 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
             approval_granularity: ApprovalGranularity::PerAction,
             linux_status: FeatureStatus::Implemented,
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 200_000,
+            structured_output: false,
+            vision: true,
+            reasoning_controls: true,
+            modalities: vec!["text".into(), "image".into()],
             notes: if anthropic_key_set {
                 "Нативный /v1/messages клиент (ANTHROPIC_API_KEY найден в env); требуется явное согласие на внешнюю отправку."
             } else {
                 "Клиент /v1/messages реализован; задайте ANTHROPIC_API_KEY (или KAIC_ANTHROPIC_API_KEY) и явное согласие."
+            }
+            .into(),
+        },
+        ProviderCapabilities {
+            provider: ProviderKind::GeminiApi,
+            execution_origin: ExecutionOrigin::KaicNativeAgent,
+            label: ProviderKind::GeminiApi.label_ru().into(),
+            available: gemini_key_set,
+            binary_path: None,
+            status: FeatureStatus::Implemented,
+            streaming: true,
+            tool_calling: true,
+            cancellation: true,
+            multi_session: true,
+            approval_granularity: ApprovalGranularity::PerAction,
+            linux_status: FeatureStatus::Implemented,
+            freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 1_000_000,
+            structured_output: true,
+            vision: true,
+            reasoning_controls: true,
+            modalities: vec!["text".into(), "image".into()],
+            notes: if gemini_key_set {
+                "Нативный клиент /v1beta/models/:streamGenerateContent (x-goog-api-key или Google OAuth Bearer); требуется явное согласие."
+            } else {
+                "Клиент /v1beta Gemini реализован; задайте GEMINI_API_KEY / GOOGLE_API_KEY или подключите Google OAuth."
             }
             .into(),
         },
@@ -316,6 +451,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
             approval_granularity: ApprovalGranularity::LaunchConsentAndSandbox,
             linux_status: FeatureStatus::Implemented,
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 192_000,
+            structured_output: true,
+            vision: false,
+            reasoning_controls: true,
+            modalities: vec!["text".into()],
             notes: if codex_found.is_some() {
                 "Внешний `codex exec --json --ephemeral` (подписка); KAIC не читает ~/.codex/auth.json."
             } else {
@@ -345,6 +486,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
                 FeatureStatus::Unavailable
             },
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 200_000,
+            structured_output: false,
+            vision: false,
+            reasoning_controls: true,
+            modalities: vec!["text".into()],
             notes: if claude_found.is_some() {
                 "Внешний `claude -p --output-format stream-json --verbose`; KAIC не читает токены ~/.claude, --permission-mode (plan/acceptEdits)."
             } else {
@@ -374,6 +521,12 @@ pub fn probe_providers() -> Vec<ProviderCapabilities> {
                 FeatureStatus::Unavailable
             },
             freebsd_status: FeatureStatus::Unavailable,
+            is_local: false,
+            context_window_tokens: 200_000,
+            structured_output: false,
+            vision: false,
+            reasoning_controls: true,
+            modalities: vec!["text".into()],
             notes: if agy_found.is_some() {
                 "Внешний `agy --print --output-format stream-json --sandbox`; KAIC не читает токены Antigravity."
             } else {
@@ -464,6 +617,7 @@ struct ExternalCliSpec<'a> {
     args: Vec<String>,
     model_label: String,
     prompt: &'a str,
+    stdin: Option<&'a str>,
     dynamic_interaction: bool,
 }
 
@@ -556,6 +710,175 @@ pub async fn run_codex_cli_with_binary_effort(
     .await
 }
 
+/// Keep provider selection and authentication inside the official CLI.
+/// In particular, never forward provider keys, custom endpoints, proxies,
+/// hooks such as NODE_OPTIONS, or KAIC's environment to these processes.
+pub(super) fn subscription_command(provider: ProviderKind, binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    configure_subscription_env(provider, &mut cmd);
+    cmd
+}
+
+fn configure_subscription_env(provider: ProviderKind, cmd: &mut Command) {
+    if matches!(provider, ProviderKind::CodexCli | ProviderKind::AgyCli) {
+        cmd.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        if provider == ProviderKind::CodexCli
+            && let Some(home) = std::env::var_os("CODEX_HOME")
+        {
+            cmd.env("CODEX_HOME", home);
+        }
+    }
+}
+
+fn codex_subscription_args(args: &mut Vec<String>) {
+    args.extend(
+        [
+            "--ignore-user-config",
+            "-c",
+            "forced_login_method='chatgpt'",
+            "-c",
+            "model_provider='openai'",
+            "-c",
+            "mcp_servers={}",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "hooks",
+        ]
+        .map(String::from),
+    );
+}
+
+// Official agy headless NDJSON keeps the prompt out of the process list.
+// Explicit legacy adapters supplied by the caller still use --print=<prompt>.
+fn agy_input(binary: &Path, args: &mut Vec<String>, prompt: &str) -> Option<String> {
+    let installed = binary.file_name().is_some_and(|s| s == "agy")
+        || find_in_path("agy")
+            .and_then(|p| p.canonicalize().ok())
+            .zip(binary.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    if !installed {
+        args.push(format!("--print={}", clamp_prompt_for_argv(prompt, 96_000)));
+        return None;
+    }
+    args.extend(["--input-format".into(), "stream-json".into()]);
+    let frame = serde_json::json!({"event":"user","message":{"content":prompt}});
+    Some(format!("{frame}\n"))
+}
+
+// A CLI may wait for authentication, emit output, or never read stdin. Never
+// block the same task that polls cancellation or reaps its process group.
+struct CliInput<'a> {
+    pipe: Option<std::io::PipeWriter>,
+    pending: &'a [u8],
+}
+
+impl<'a> CliInput<'a> {
+    fn attach(cmd: &mut Command, prompt: Option<&'a str>) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let Some(prompt) = prompt else {
+            cmd.stdin(Stdio::null());
+            return Ok(Self {
+                pipe: None,
+                pending: &[],
+            });
+        };
+        let (reader, writer) = std::io::pipe()?;
+        let fd = writer.as_raw_fd();
+        // SAFETY: writer owns fd throughout both syscalls. Only its end is
+        // made nonblocking, so the child's stdin retains blocking semantics.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        cmd.stdin(reader);
+        Ok(Self {
+            pipe: Some(writer),
+            pending: prompt.as_bytes(),
+        })
+    }
+
+    fn pump(&mut self, idle_ms: u64) -> Duration {
+        if let Some(writer) = &mut self.pipe {
+            match writer.write(self.pending) {
+                Ok(n) if n > 0 && n < self.pending.len() => {
+                    self.pending = &self.pending[n..];
+                    return Duration::from_millis(1);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Duration::from_millis(2);
+                }
+                _ => self.pipe = None, // EOF, or child closed stdin. Collect its actual exit status.
+            }
+        }
+        Duration::from_millis(idle_ms)
+    }
+}
+
+fn agy_subscription_args(args: &mut Vec<String>) {
+    args.extend(
+        [
+            "--no-server",
+            "--disable-slash-commands",
+            "--settings",
+            r#"{"useG1Credits":false,"modelProvider":"","toolPermission":"strict"}"#,
+        ]
+        .map(String::from),
+    );
+}
+
+// Raw CLI diagnostics can contain login URLs, account IDs or credentials.
+// Preserve quota signals for routing without propagating the original message.
+fn cli_diagnostic(provider: ProviderKind, message: &str) -> &str {
+    if !matches!(provider, ProviderKind::CodexCli | ProviderKind::AgyCli) || message.is_empty() {
+        return message;
+    }
+    let lower = message.to_ascii_lowercase();
+    if [
+        "429",
+        "rate_limit",
+        "rate limit",
+        "usage limit",
+        "quota exceeded",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        "rate_limit: исчерпан лимит подписки"
+    } else {
+        "проверьте состояние подключения и версию официального CLI"
+    }
+}
+
 pub async fn run_codex_cli_with_binary_options(
     binary: &Path,
     config: CodexCliConfig,
@@ -583,6 +906,7 @@ pub async fn run_codex_cli_with_binary_options(
         "--color".to_string(),
         "never".to_string(),
     ];
+    codex_subscription_args(&mut args);
     if effort != ReasoningEffort::Auto {
         args.push("-c".to_string());
         args.push(format!("model_reasoning_effort={}", effort.id()));
@@ -612,6 +936,7 @@ pub async fn run_codex_cli_with_binary_options(
             args,
             model_label,
             prompt: &config.prompt,
+            stdin: Some(&config.prompt),
             dynamic_interaction: opts.dynamic_interaction,
         },
         cancel,
@@ -764,6 +1089,7 @@ pub async fn run_claude_cli_with_binary_options(
             args,
             model_label,
             prompt: &config.prompt,
+            stdin: Some(&config.prompt),
             dynamic_interaction: opts.dynamic_interaction,
         },
         cancel,
@@ -884,6 +1210,7 @@ pub async fn run_agy_cli_with_binary_options(
         "--mode".to_string(),
         mode.to_string(),
     ];
+    agy_subscription_args(&mut args);
     let resolved_model = config
         .model
         .as_deref()
@@ -898,9 +1225,7 @@ pub async fn run_agy_cli_with_binary_options(
         args.push("--effort".to_string());
         args.push(effort.id().to_string());
     }
-    // В agy флаг --print принимает текст запроса как значение (`--print=<prompt>`).
-    // Если передать `--print --output-format ...`, парсер флагов agy съест `--output-format` как промпт!
-    args.push(format!("--print={}", config.prompt));
+    let stdin = agy_input(binary, &mut args, &config.prompt);
     let model_label = resolved_model.unwrap_or_else(|| "agy-subscription-default".into());
     run_external_cli_subprocess(
         binary,
@@ -915,6 +1240,7 @@ pub async fn run_agy_cli_with_binary_options(
             args,
             model_label,
             prompt: &config.prompt,
+            stdin: stdin.as_deref(),
             dynamic_interaction: opts.dynamic_interaction,
         },
         cancel,
@@ -967,6 +1293,7 @@ async fn run_external_cli_subprocess(
                 "{} управляет собственными инструментами внутри CLI (режим {}). Подтверждение действует на запуск и отправку контекста внешнему провайдеру.",
                 spec.display_name, spec.sandbox_label
             ),
+            expires_at_epoch_secs: None,
         };
         let ev = AgentEvent::ApprovalRequested {
             request_id: req.request_id.clone(),
@@ -997,6 +1324,11 @@ async fn run_external_cli_subprocess(
                     unverified_subtasks: 0,
                     blocked: false,
                     cancelled: true,
+                    completion_outcome: super::CompletionOutcome::Cancelled,
+                    telemetry: Default::default(),
+                    paused: false,
+                    stop_reason: Some(super::PersistentStopReason::ManualStop),
+                    ..Default::default()
                 });
             }
             Some(dec) => {
@@ -1017,12 +1349,18 @@ async fn run_external_cli_subprocess(
                         unverified_subtasks: 0,
                         blocked: true,
                         cancelled: false,
+                        completion_outcome: super::CompletionOutcome::Blocked,
+                        telemetry: Default::default(),
+                        paused: false,
+                        stop_reason: Some(super::PersistentStopReason::ApprovalRequired),
+                        ..Default::default()
                     });
                 }
             }
         }
     }
 
+    super::subscriptions::guard_cli(spec.provider, binary, &spec.model_label, None, cancel).await?;
     let step_ev = AgentEvent::Step {
         step: 1,
         max_steps: 1,
@@ -1040,10 +1378,10 @@ async fn run_external_cli_subprocess(
         spec.display_name, spec.sandbox_label
     )));
 
-    let mut cmd = Command::new(binary);
+    let mut cmd = subscription_command(spec.provider, binary);
+    let mut input = CliInput::attach(&mut cmd, spec.stdin)?;
     cmd.args(&spec.args)
         .current_dir(guard.root())
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     unsafe {
@@ -1064,10 +1402,8 @@ async fn run_external_cli_subprocess(
             binary.display()
         )
     })?;
+    drop(cmd); // Release the parent's copy of the child's pipe reader.
     let pgid = child.id() as libc::pid_t;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(spec.prompt.as_bytes());
-    }
 
     let stdout = child
         .stdout
@@ -1120,6 +1456,7 @@ async fn run_external_cli_subprocess(
 
     let mut final_text = String::new();
     let mut changed_files = Vec::new();
+    let mut agy = AgyStream::default();
     let mut cancelled = false;
     let start = Instant::now();
     let timeout = Duration::from_secs(300);
@@ -1129,6 +1466,7 @@ async fn run_external_cli_subprocess(
             let prev_events = events.len();
             let prev_files = changed_files.len();
             process_external_jsonl_line(
+                &mut agy,
                 spec.provider,
                 &line,
                 &mut final_text,
@@ -1177,6 +1515,7 @@ async fn run_external_cli_subprocess(
             }
             while let Ok(line) = line_rx.try_recv() {
                 process_external_jsonl_line(
+                    &mut agy,
                     spec.provider,
                     &line,
                     &mut final_text,
@@ -1189,13 +1528,16 @@ async fn run_external_cli_subprocess(
                 .take()
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
-            if !status.success() {
+            if !status.success() || agy.failure().is_some() {
                 live_seat.keyboard.typing = false;
                 live_seat.pointer.active = false;
                 live_seat.control_live = false;
                 live_seat.status = "ошибка".into();
                 emit(AgentStreamEvent::SeatUpdate(live_seat));
-                let detail = err_lines.join("\n");
+                let diagnostics = err_lines.join("\n");
+                let detail = agy
+                    .failure()
+                    .unwrap_or_else(|| cli_diagnostic(spec.provider, &diagnostics));
                 bail!(
                     "{} завершился с ошибкой ({status}){}",
                     spec.display_name,
@@ -1220,7 +1562,7 @@ async fn run_external_cli_subprocess(
                 spec.display_name
             );
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(input.pump(30)).await;
     }
 
     live_seat.keyboard.typing = false;
@@ -1262,6 +1604,11 @@ async fn run_external_cli_subprocess(
             unverified_subtasks: 0,
             blocked: false,
             cancelled: true,
+            completion_outcome: super::CompletionOutcome::Cancelled,
+            telemetry: Default::default(),
+            paused: false,
+            stop_reason: Some(super::PersistentStopReason::ManualStop),
+            ..Default::default()
         });
     }
 
@@ -1284,10 +1631,78 @@ async fn run_external_cli_subprocess(
         unverified_subtasks: 0,
         blocked: false,
         cancelled: false,
+        completion_outcome: super::CompletionOutcome::Completed,
+        telemetry: Default::default(),
+        paused: false,
+        stop_reason: Some(super::PersistentStopReason::CompletedVerified),
+        ..Default::default()
     })
 }
 
+// agy 1.6 stream-json is NDJSON with an authoritative terminal result.
+// Retain legacy --output-format stream-json compatibility for older CLIs.
+#[derive(Default)]
+enum AgyStream {
+    #[default]
+    Legacy,
+    InProgress,
+    Completed,
+    Failed(String),
+}
+
+impl AgyStream {
+    fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(message) => Some(message),
+            Self::InProgress => Some("Antigravity CLI не прислал итоговый result"),
+            _ => None,
+        }
+    }
+
+    fn consume(
+        &mut self,
+        frame: &Value,
+        text: &mut String,
+        emit: &mut impl FnMut(AgentStreamEvent),
+    ) {
+        if matches!(self, Self::Completed | Self::Failed(_)) {
+            return;
+        }
+        *self = Self::InProgress;
+        match frame["event"].as_str() {
+            Some("step_update") if frame["step_update"]["step_type"] == "agent_response" => {
+                if let Some(delta) = frame["step_update"]["text_delta"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    text.push_str(delta);
+                    emit(AgentStreamEvent::TextDelta(delta.into()));
+                }
+            }
+            Some("result") => {
+                let result = &frame["result"];
+                if result["status"] != "SUCCESS" || !result["response"].is_string() {
+                    let message = result["error"].as_str().unwrap_or("error");
+                    *self = Self::Failed(cli_diagnostic(ProviderKind::AgyCli, message).into());
+                    return;
+                }
+                let response = result["response"].as_str().unwrap_or_default();
+                if let Some(suffix) = response
+                    .strip_prefix(text.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    emit(AgentStreamEvent::TextDelta(suffix.into()));
+                }
+                *text = response.into();
+                *self = Self::Completed;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn process_external_jsonl_line(
+    agy: &mut AgyStream,
     provider: ProviderKind,
     line: &str,
     final_text: &mut String,
@@ -1306,7 +1721,11 @@ fn process_external_jsonl_line(
         process_codex_value(&v, final_text, changed_files, events, emit);
         return;
     }
-    // Claude / Agy stream-json (assistant content blocks, result, error)
+    if provider == ProviderKind::AgyCli && v["event"].is_string() {
+        agy.consume(&v, final_text, emit);
+        return;
+    }
+    // Claude / legacy Agy stream-json (assistant content blocks, result, error)
     let kind = v["type"].as_str().unwrap_or("");
     match kind {
         "assistant" => {
@@ -1390,7 +1809,7 @@ fn process_external_jsonl_line(
                 .or_else(|| v["message"].as_str())
             {
                 let ev = AgentEvent::Blocked {
-                    reason: format!("{}: {msg}", provider.label_en()),
+                    reason: format!("{}: {}", provider.label_en(), cli_diagnostic(provider, msg)),
                 };
                 events.push(ev.clone());
                 emit(AgentStreamEvent::Event(ev));
@@ -1471,7 +1890,7 @@ fn process_codex_value(
         "error" => {
             if let Some(msg) = v["message"].as_str() {
                 let ev = AgentEvent::Blocked {
-                    reason: format!("Codex CLI: {msg}"),
+                    reason: format!("Codex CLI: {}", cli_diagnostic(ProviderKind::CodexCli, msg)),
                 };
                 events.push(ev.clone());
                 emit(AgentStreamEvent::Event(ev));
@@ -1598,8 +2017,16 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<(String, String)> {
     indexed.into_iter().map(|(_, pair)| pair).collect()
 }
 
-fn run_command_stdout_bounded(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(bin)
+pub(crate) fn run_command_stdout_bounded(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    command_stdout_bounded(Command::new(bin), args, timeout)
+}
+
+fn command_stdout_bounded(mut cmd: Command, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1629,6 +2056,234 @@ fn run_command_stdout_bounded(bin: &Path, args: &[&str], timeout: Duration) -> O
     stdout_handle.and_then(|h| h.join().ok())
 }
 
+fn run_command_status_bounded(
+    provider: ProviderKind,
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, String)> {
+    let mut child = {
+        let mut attempts = 0usize;
+        loop {
+            match subscription_command(provider, bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut ok = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ok = status.success();
+                break;
+            }
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    let out = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if timed_out {
+        return None;
+    }
+    let combined = format!("{out}\n{err}");
+    Some((ok, combined))
+}
+
+/// Статус авторизации официальной подписки через её собственный CLI (без чтения файлов токенов).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionAuthStatus {
+    pub provider: ProviderKind,
+    pub id: String,
+    pub binary: String,
+    pub installed: bool,
+    pub authenticated: Option<bool>,
+    pub summary_ru: String,
+    pub login_command: String,
+}
+
+/// Проверяет статус входа через официальную подкоманду CLI (без чтения `~/.codex/auth.json`, `~/.claude`, `~/.gemini`).
+pub fn probe_subscription_auth_with_binary(
+    provider: ProviderKind,
+    binary: Option<&Path>,
+) -> SubscriptionAuthStatus {
+    let (id, bin_name, login_command) = match provider {
+        ProviderKind::CodexCli => ("codex", "codex", "kaic auth codex"),
+        ProviderKind::ClaudeCli => ("claude_cli", "claude", "kaic auth claude"),
+        ProviderKind::AgyCli => ("agy", "agy", "kaic auth agy"),
+        _ => {
+            return SubscriptionAuthStatus {
+                provider,
+                id: provider.short_label().to_string(),
+                binary: String::new(),
+                installed: false,
+                authenticated: None,
+                summary_ru: "не является CLI-подпиской".into(),
+                login_command: String::new(),
+            };
+        }
+    };
+    let Some(bin) = binary else {
+        return SubscriptionAuthStatus {
+            provider,
+            id: id.into(),
+            binary: bin_name.into(),
+            installed: false,
+            authenticated: None,
+            summary_ru: "CLI не найден в PATH".into(),
+            login_command: login_command.into(),
+        };
+    };
+    let timeout = Duration::from_secs(2);
+    let (authenticated, summary_ru) = match provider {
+        ProviderKind::CodexCli => {
+            match run_command_status_bounded(provider, bin, &["login", "status"], timeout) {
+                Some((ok, output)) => {
+                    let low = output.to_ascii_lowercase();
+                    if ok
+                        && low.lines().any(|line| {
+                            matches!(
+                                line.trim(),
+                                "logged in using chatgpt" | "logged in with chatgpt"
+                            )
+                        })
+                    {
+                        (Some(true), "авторизован (ChatGPT)".into())
+                    } else {
+                        (Some(false), "требуется вход: kaic auth codex".into())
+                    }
+                }
+                None => (None, "статус не определён (таймаут CLI)".into()),
+            }
+        }
+        ProviderKind::ClaudeCli => {
+            match run_command_status_bounded(provider, bin, &["auth", "status"], timeout) {
+                Some((ok, output)) => {
+                    let low = output.to_ascii_lowercase();
+                    let explicitly_out = low.contains("\"loggedin\": false")
+                        || low.contains("\"loggedin\":false")
+                        || low.contains("not logged in");
+                    if ok && !explicitly_out {
+                        (Some(true), "авторизован (Claude)".into())
+                    } else {
+                        (Some(false), "требуется вход: kaic auth claude".into())
+                    }
+                }
+                None => (None, "статус не определён (таймаут CLI)".into()),
+            }
+        }
+        ProviderKind::AgyCli => {
+            match run_command_status_bounded(provider, bin, &["login", "--status"], timeout) {
+                Some((ok, _output)) => {
+                    // Никогда не копируем email или содержимое ответа в логи/JSON.
+                    if ok {
+                        (Some(true), "авторизован (Google OAuth)".into())
+                    } else {
+                        (Some(false), "требуется вход: kaic auth agy".into())
+                    }
+                }
+                None => (None, "статус не определён (таймаут CLI)".into()),
+            }
+        }
+        _ => unreachable!(),
+    };
+    SubscriptionAuthStatus {
+        provider,
+        id: id.into(),
+        binary: bin_name.into(),
+        installed: true,
+        authenticated,
+        summary_ru,
+        login_command: login_command.into(),
+    }
+}
+
+pub fn probe_subscription_auth_status(provider: ProviderKind) -> SubscriptionAuthStatus {
+    let binary = provider.subscription_binary().and_then(find_in_path);
+    probe_subscription_auth_with_binary(provider, binary.as_deref())
+}
+
+static SUB_AUTH_CACHE: OnceLock<Mutex<Vec<SubscriptionAuthStatus>>> = OnceLock::new();
+static SUB_AUTH_PROBE: ProbeSlot = ProbeSlot::new();
+
+pub fn cached_subscription_auth_statuses() -> Vec<SubscriptionAuthStatus> {
+    SUB_AUTH_CACHE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Фоново обновляет кэш статусов входа подписок (`codex`, `claude`, `agy`), не блокируя TUI.
+pub fn refresh_subscription_auth_async(on_update: Arc<dyn Fn() + Send + Sync>) {
+    if !SUB_AUTH_PROBE.try_begin(Duration::from_secs(30)) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let fresh = [
+            ProviderKind::CodexCli,
+            ProviderKind::ClaudeCli,
+            ProviderKind::AgyCli,
+        ]
+        .into_iter()
+        .map(probe_subscription_auth_status)
+        .collect::<Vec<_>>();
+        let changed = SUB_AUTH_CACHE
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .map(|mut g| {
+                let differs = *g != fresh;
+                *g = fresh;
+                differs
+            })
+            .unwrap_or(false);
+        SUB_AUTH_PROBE.finish();
+        if changed {
+            on_update();
+        }
+    });
+}
+
 /// Признак устаревшей модели по описанию, которое отдаёт сам CLI (без захардкоженных имён).
 pub fn is_legacy_model_desc(desc: &str) -> bool {
     let low = desc.trim().to_ascii_lowercase();
@@ -1638,6 +2293,7 @@ pub fn is_legacy_model_desc(desc: &str) -> bool {
 /// Разбирает JSON-каталог `codex debug models` ровно так, как его отдаёт установленный CLI:
 /// все модели с `visibility != "hide"`, порядок по `priority`, имя и описание — из каталога.
 pub fn parse_codex_models_json(raw: &str) -> Vec<(String, String, String)> {
+    super::reasoning::ingest_codex_models_json_metadata(raw);
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
@@ -1883,10 +2539,12 @@ pub fn seed_agy_models_cache(models: Vec<(String, String)>) {
     if models.is_empty() {
         return;
     }
-    if let Ok(mut guard) = agy_cache().lock()
-        && guard.is_empty()
-    {
-        *guard = models;
+    if let Ok(mut guard) = agy_cache().lock() {
+        for (id, display) in models {
+            if !guard.iter().any(|(existing, _)| existing == &id) {
+                guard.push((id, display));
+            }
+        }
     }
 }
 
@@ -1948,7 +2606,9 @@ pub fn models_loading(kind: ProviderKind) -> bool {
         ProviderKind::CodexCli => CODEX_PROBE.is_in_flight(),
         ProviderKind::ClaudeCli => CLAUDE_PROBE.is_in_flight(),
         ProviderKind::AgyCli => AGY_PROBE.is_in_flight(),
-        ProviderKind::OpenAiCompat | ProviderKind::AnthropicApi => API_PROBE.is_in_flight(),
+        ProviderKind::OpenAiCompat | ProviderKind::AnthropicApi | ProviderKind::GeminiApi => {
+            API_PROBE.is_in_flight()
+        }
         _ => false,
     }
 }
@@ -1978,37 +2638,41 @@ pub fn deduplicate_agy_models(raw: &[(String, String)]) -> Vec<(String, String)>
     out
 }
 
-/// Подбирает точный идентификатор модели `agy` с учётом выбранного `ReasoningEffort`
-/// среди реально полученных вариантов из `agy models`.
-pub fn resolve_agy_model_for_effort(raw_model: &str, effort: ReasoningEffort) -> String {
+/// Подбирает точный идентификатор модели `agy` строго по нативному имени уровня
+/// среди реально полученных вариантов из `agy models` без искусственного маппинга.
+pub fn resolve_agy_model_for_native_effort(raw_model: &str, effort: Option<&str>) -> String {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let raw = cached_agy_models();
     let (base_id, _) = strip_agy_effort_suffix(trimmed, trimmed);
-    let prefs: &[&str] = match effort {
-        ReasoningEffort::Auto => &["-high", "-medium", "-xhigh", "-low"],
-        ReasoningEffort::XHigh => &["-xhigh", "-high", "-medium", "-low"],
-        ReasoningEffort::High => &["-high", "-xhigh", "-medium", "-low"],
-        ReasoningEffort::Medium => &["-medium", "-high", "-low", "-xhigh"],
-        ReasoningEffort::Low => &["-low", "-medium", "-high", "-xhigh"],
-    };
-    if effort != ReasoningEffort::Auto || base_id == trimmed {
-        for suf in prefs {
-            let candidate = format!("{base_id}{suf}");
-            if raw.iter().any(|(id, _)| id == &candidate) {
-                return candidate;
-            }
+    if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = format!("{base_id}-{}", eff.to_ascii_lowercase());
+        if let Some((exact, _)) = raw
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&candidate))
+        {
+            return exact.clone();
         }
     }
-    if raw.iter().any(|(id, _)| id == trimmed) {
-        return trimmed.to_string();
+    if let Some((exact, _)) = raw.iter().find(|(id, _)| id.eq_ignore_ascii_case(trimmed)) {
+        return exact.clone();
     }
-    if raw.iter().any(|(id, _)| id == base_id) {
-        return base_id.to_string();
+    if let Some((exact, _)) = raw.iter().find(|(id, _)| id.eq_ignore_ascii_case(base_id)) {
+        return exact.clone();
     }
     trimmed.to_string()
+}
+
+/// Подбирает точный идентификатор модели `agy` для `ReasoningEffort`
+/// строго без искусственных маппингов (например, `XHigh` не подменяется на `-high`).
+pub fn resolve_agy_model_for_effort(raw_model: &str, effort: ReasoningEffort) -> String {
+    let eff = match effort {
+        ReasoningEffort::Auto => None,
+        other => Some(other.id()),
+    };
+    resolve_agy_model_for_native_effort(raw_model, eff)
 }
 
 /// Каталог моделей подключённого подписочного CLI ровно в том виде, в котором его отдаёт
@@ -2046,14 +2710,18 @@ pub fn cli_models_for_provider(kind: ProviderKind) -> Vec<(String, String, Strin
 }
 
 fn probe_codex_models(bin: &Path) -> Vec<(String, String, String)> {
-    let live = run_command_stdout_bounded(bin, &["debug", "models"], Duration::from_secs(6))
-        .map(|raw| parse_codex_models_json(&raw))
-        .unwrap_or_default();
+    let live = command_stdout_bounded(
+        subscription_command(ProviderKind::CodexCli, bin),
+        &["debug", "models"],
+        Duration::from_secs(6),
+    )
+    .map(|raw| parse_codex_models_json(&raw))
+    .unwrap_or_default();
     if !live.is_empty() {
         return live;
     }
-    run_command_stdout_bounded(
-        bin,
+    command_stdout_bounded(
+        subscription_command(ProviderKind::CodexCli, bin),
         &["debug", "models", "--bundled"],
         Duration::from_secs(3),
     )
@@ -2149,6 +2817,38 @@ async fn fetch_api_models(allow_external: bool) -> Vec<(ProviderKind, String, St
             }
         }
     }
+
+    let gemini_models = "https://generativelanguage.googleapis.com/v1beta/models";
+    if let Some(key) =
+        super::resolve_api_key_for_endpoint(ProviderKind::GeminiApi, gemini_models, None)
+        && let Ok(resp) = http
+            .get(gemini_models)
+            .header("x-goog-api-key", key.expose())
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<Value>().await
+    {
+        for m in body["models"].as_array().into_iter().flatten() {
+            let supports_gen = m["supportedGenerationMethods"]
+                .as_array()
+                .is_none_or(|methods| {
+                    methods
+                        .iter()
+                        .any(|v| v.as_str() == Some("generateContent"))
+                });
+            if !supports_gen {
+                continue;
+            }
+            if let Some(name) = m["name"].as_str() {
+                let id = name.strip_prefix("models/").unwrap_or(name).trim();
+                if !id.is_empty() {
+                    let title = m["displayName"].as_str().unwrap_or(id).to_string();
+                    out.push((ProviderKind::GeminiApi, id.to_string(), title));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -2208,9 +2908,13 @@ pub fn refresh_models_async(allow_external_api: bool, on_update: Arc<dyn Fn() + 
     {
         let cb = Arc::clone(&on_update);
         std::thread::spawn(move || {
-            let parsed = run_command_stdout_bounded(&bin, &["models"], Duration::from_secs(12))
-                .map(|raw| parse_agy_models_output(&raw))
-                .unwrap_or_default();
+            let parsed = command_stdout_bounded(
+                subscription_command(ProviderKind::AgyCli, &bin),
+                &["models"],
+                Duration::from_secs(12),
+            )
+            .map(|raw| parse_agy_models_output(&raw))
+            .unwrap_or_default();
             let changed = !parsed.is_empty()
                 && agy_cache()
                     .lock()
@@ -2273,13 +2977,17 @@ pub fn warm_cli_models_async(on_update: impl Fn() + Send + Sync + 'static) {
 // diff-превью и динамический режим (AgentSeat) выполняются САМИМ KAIC.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct CliModelBackend {
+    subscription_dir: Option<PathBuf>,
     provider: ProviderKind,
     binary: PathBuf,
+    base_model: Option<String>,
     model: Option<String>,
     model_label: String,
     effort: ReasoningEffort,
-    workspace: PathBuf,
+    live_effort: super::reasoning::LiveEffortControl,
+    workspace: Option<PathBuf>,
     external_consent: bool,
 }
 
@@ -2291,19 +2999,28 @@ impl CliModelBackend {
         workspace: PathBuf,
         external_consent: bool,
     ) -> Result<Self> {
-        let bin_name = match provider {
-            ProviderKind::CodexCli => "codex",
-            ProviderKind::ClaudeCli => "claude",
-            ProviderKind::AgyCli => "agy",
-            other => bail!(
-                "Провайдер {} не является внешним CLI-бэкендом модели",
-                other.label_ru()
-            ),
-        };
+        let bin_name = provider.subscription_binary().with_context(|| {
+            format!(
+                "{} is not a subscription model provider",
+                provider.label_en()
+            )
+        })?;
         let binary = find_in_path(bin_name).with_context(|| {
             format!("Официальный CLI `{bin_name}` не найден в PATH. Установите и авторизуйте его локально.")
         })?;
         Self::with_binary(provider, binary, model, effort, workspace, external_consent)
+    }
+
+    pub fn with_subscription_dir(mut self, data_dir: &Path) -> Self {
+        self.subscription_dir = Some(data_dir.to_owned());
+        self
+    }
+
+    /// Use the installed CLI for a model turn in a private directory.
+    /// KAIC runs any requested workspace tools separately.
+    pub fn for_subscription(mut self) -> Self {
+        self.workspace = None;
+        self
     }
 
     pub fn with_binary(
@@ -2323,8 +3040,24 @@ impl CliModelBackend {
         let cleaned_model = model
             .as_deref()
             .and_then(|m| normalize_cli_model_arg(provider, m));
+        let base_model = match (provider, cleaned_model.as_deref()) {
+            (ProviderKind::AgyCli, Some(m)) => {
+                let (base, _) = strip_agy_effort_suffix(m, m);
+                Some(base.to_string())
+            }
+            _ => cleaned_model.clone(),
+        };
+        let cap_target = base_model.as_deref().unwrap_or("");
+        let caps = super::reasoning::resolve_model_effort_capabilities(provider, cap_target);
+        let initial_effort = match effort {
+            ReasoningEffort::Auto => None,
+            other => caps.validate(other.id()),
+        };
         let resolved_model = match (provider, cleaned_model) {
-            (ProviderKind::AgyCli, Some(m)) => Some(resolve_agy_model_for_effort(&m, effort)),
+            (ProviderKind::AgyCli, Some(m)) => Some(resolve_agy_model_for_native_effort(
+                &m,
+                initial_effort.as_deref(),
+            )),
             (_, other) => other,
         };
         let model_label = resolved_model
@@ -2332,22 +3065,75 @@ impl CliModelBackend {
             .unwrap_or_else(|| format!("{}-subscription-default", provider.short_label()));
         Ok(Self {
             provider,
-            binary,
+            binary: std::path::absolute(binary)?,
+            base_model,
             model: resolved_model,
             model_label,
             effort,
-            workspace,
+            live_effort: super::reasoning::LiveEffortControl::new(initial_effort),
+            subscription_dir: None,
+            workspace: Some(workspace),
             external_consent,
         })
     }
+
+    pub fn with_native_effort(mut self, effort: Option<String>) -> Self {
+        let cap_target = self
+            .base_model
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or(&self.model_label);
+        let caps = super::reasoning::resolve_model_effort_capabilities(self.provider, cap_target);
+        let validated = effort.as_deref().and_then(|e| caps.validate(e));
+        self.live_effort.set(validated.clone());
+        if self.provider == ProviderKind::AgyCli
+            && let Some(base) = &self.base_model
+        {
+            let resolved = resolve_agy_model_for_native_effort(base, validated.as_deref());
+            self.model_label = resolved.clone();
+            self.model = Some(resolved);
+        }
+        self
+    }
+
+    pub fn with_live_effort(mut self, control: super::reasoning::LiveEffortControl) -> Self {
+        self.live_effort = control;
+        if self.provider == ProviderKind::AgyCli
+            && let Some(base) = &self.base_model
+        {
+            let cur = self.live_effort.get();
+            let resolved = resolve_agy_model_for_native_effort(base, cur.as_deref());
+            self.model_label = resolved.clone();
+            self.model = Some(resolved);
+        }
+        self
+    }
+
+    fn effective_effort(&self) -> (super::reasoning::ModelEffortCapabilities, Option<String>) {
+        let cap_target = self
+            .base_model
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or(&self.model_label);
+        let caps = super::reasoning::resolve_model_effort_capabilities(self.provider, cap_target);
+        let live = self.live_effort.get();
+        let validated =
+            live.as_deref()
+                .and_then(|e| caps.validate(e))
+                .or_else(|| match self.effort {
+                    ReasoningEffort::Auto => None,
+                    other => caps.validate(other.id()),
+                });
+        (caps, validated)
+    }
 }
 
-struct CliTurnTempDir {
-    path: PathBuf,
+pub(super) struct CliTurnTempDir {
+    pub(super) path: PathBuf,
 }
 
 impl CliTurnTempDir {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let path = std::env::temp_dir().join(format!(
             "kaic-turn-{}-{}",
@@ -2492,6 +3278,7 @@ fn render_kaic_tools_block(tools: &[Value], kaic_system_text: &str) -> String {
   ]\n\
 }}\n\
 Правила:\n\
+0. Ты работаешь ТОЛЬКО как чистая языковая модель-транспорт для KAIC Harness. НИКОГДА не вызывай встроенные инструменты, терминал, MCP, плагины или скиллы внешней CLI-оболочки (Antigravity/Codex/Claude) — любые действия с файлами и командами возвращай исключительно в массиве `tool_calls` JSON-схемы KAIC.\n\
 1. Чтобы выполнить действие на диске или запустить сборку/проверку, заполни массив `tool_calls`. Поле `arguments_json` должно быть валидной JSON-строкой с аргументами инструмента.\n\
 2. После возврата непустого `tool_calls` KAIC Harness реально выполнит все вызовы и передаст тебе их точный вывод на следующем шаге.\n\
 3. Возвращай `\"tool_calls\": []` ТОЛЬКО тогда, когда все файлы уже реально созданы, собраны, запущены и проверены, и запиши итоговый ответ пользователю в `\"text\"`.\n\n\
@@ -2786,6 +3573,42 @@ impl super::AgentModelBackend for CliModelBackend {
         &self.model_label
     }
 
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn set_reasoning_effort(&mut self, effort: Option<String>) {
+        let cap_target = self
+            .base_model
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or(&self.model_label);
+        let caps = super::reasoning::resolve_model_effort_capabilities(self.provider, cap_target);
+        let validated = effort.as_deref().and_then(|e| caps.validate(e));
+        self.live_effort.set(validated.clone());
+        if self.provider == ProviderKind::AgyCli
+            && let Some(base) = &self.base_model
+        {
+            let resolved = resolve_agy_model_for_native_effort(base, validated.as_deref());
+            self.model_label = resolved.clone();
+            self.model = Some(resolved);
+        }
+    }
+
+    fn current_reasoning_effort(&self) -> Option<String> {
+        self.live_effort.get()
+    }
+
+    fn attach_live_effort(&mut self, control: super::reasoning::LiveEffortControl) {
+        self.live_effort = control;
+    }
+
+    fn clone_for_parallel(&self) -> Option<Box<dyn super::AgentModelBackend>> {
+        let mut cloned = self.clone();
+        cloned.live_effort = super::reasoning::LiveEffortControl::new(self.live_effort.get());
+        Some(Box::new(cloned))
+    }
+
     fn turn<'a>(
         &'a mut self,
         messages: &'a [Value],
@@ -2821,6 +3644,7 @@ impl super::AgentModelBackend for CliModelBackend {
 
             let mut args: Vec<String> = Vec::new();
             let stdin_payload: Option<String>;
+            let subscription = self.workspace.is_none();
 
             match self.provider {
                 ProviderKind::ClaudeCli => {
@@ -2829,6 +3653,14 @@ impl super::AgentModelBackend for CliModelBackend {
                     args.push("json".into());
                     args.push("--tools".into());
                     args.push(String::new());
+                    if subscription {
+                        args.extend([
+                            "--strict-mcp-config".into(),
+                            "--setting-sources".into(),
+                            String::new(),
+                            "--disable-slash-commands".into(),
+                        ]);
+                    }
                     args.push("--no-session-persistence".into());
                     args.push("--permission-mode".into());
                     args.push("default".into());
@@ -2836,11 +3668,12 @@ impl super::AgentModelBackend for CliModelBackend {
                         args.push("--system-prompt".into());
                         args.push(clamp_prompt_for_argv(&system_prompt, 60_000));
                     }
+                    let (_caps, validated_effort) = self.effective_effort();
                     args.push("--json-schema".into());
                     args.push(schema_compact.clone());
-                    if self.effort != ReasoningEffort::Auto {
+                    if let Some(eff) = validated_effort {
                         args.push("--effort".into());
-                        args.push(self.effort.id().into());
+                        args.push(eff);
                     }
                     if let Some(m) = &self.model {
                         args.push("--model".into());
@@ -2849,25 +3682,38 @@ impl super::AgentModelBackend for CliModelBackend {
                     stdin_payload = Some(step_input);
                 }
                 ProviderKind::AgyCli => {
+                    let (caps, validated_effort) = self.effective_effort();
+                    stdin_payload = agy_input(&self.binary, &mut args, &combined_prompt);
                     args.push("--output-format".into());
-                    args.push("text".into());
+                    args.push(
+                        if stdin_payload.is_some() {
+                            "stream-json"
+                        } else {
+                            "json"
+                        }
+                        .into(),
+                    );
                     args.push("--sandbox".into());
-                    args.push("--mode".into());
-                    args.push("plan".into());
-                    args.push("--disable-slash-commands".into());
+                    agy_subscription_args(&mut args);
                     args.push("--json-schema".into());
                     args.push(schema_path.display().to_string());
-                    if let Some(m) = &self.model {
+                    let resolved_agy =
+                        self.base_model
+                            .as_deref()
+                            .or(self.model.as_deref())
+                            .map(|m| {
+                                resolve_agy_model_for_native_effort(m, validated_effort.as_deref())
+                            });
+                    if let Some(m) = &resolved_agy {
                         args.push("--model".into());
                         args.push(m.clone());
                     }
-                    if self.effort != ReasoningEffort::Auto {
+                    if caps.wire_parameter.as_deref() != Some("model_suffix")
+                        && let Some(eff) = validated_effort
+                    {
                         args.push("--effort".into());
-                        args.push(self.effort.id().into());
+                        args.push(eff);
                     }
-                    let clamped = clamp_prompt_for_argv(&combined_prompt, 96_000);
-                    args.push(format!("--print={clamped}"));
-                    stdin_payload = None;
                 }
                 ProviderKind::CodexCli => {
                     let has_os_input = tools
@@ -2882,13 +3728,17 @@ impl super::AgentModelBackend for CliModelBackend {
                     };
                     args.push("exec".into());
                     args.push("--ephemeral".into());
+                    codex_subscription_args(&mut args);
+                    if subscription {
+                        args.extend(["--disable".into(), "multi_agent".into()]);
+                    }
                     args.push("--disable".into());
                     args.push("shell_tool".into());
                     args.push("--disable".into());
                     args.push("unified_exec".into());
                     args.push("--sandbox".into());
                     args.push(
-                        if allow_write {
+                        if allow_write && !subscription {
                             "workspace-write"
                         } else {
                             "read-only"
@@ -2915,13 +3765,13 @@ impl super::AgentModelBackend for CliModelBackend {
                         args.push("--model".into());
                         args.push(m.clone());
                     }
-                    let codex_effort = if self.effort == ReasoningEffort::Auto {
-                        "low"
-                    } else {
-                        self.effort.id()
-                    };
-                    args.push("-c".into());
-                    args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
+                    let (caps, validated_effort) = self.effective_effort();
+                    if let Some(codex_effort) =
+                        validated_effort.or_else(|| caps.default_level.clone())
+                    {
+                        args.push("-c".into());
+                        args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
+                    }
                     if let Some(img_path) = messages
                         .iter()
                         .rev()
@@ -2937,14 +3787,24 @@ impl super::AgentModelBackend for CliModelBackend {
                 other => bail!("Неподдерживаемый CLI-бэкенд: {}", other.label_ru()),
             }
 
-            let mut cmd = Command::new(&self.binary);
+            // The live effort selector may have changed agy's model suffix.
+            let wire_model = args
+                .windows(2)
+                .find(|pair| pair[0] == "--model")
+                .map(|pair| pair[1].as_str())
+                .unwrap_or(&self.model_label);
+            super::subscriptions::guard_cli(
+                self.provider,
+                &self.binary,
+                wire_model,
+                self.subscription_dir.as_deref(),
+                cancel,
+            )
+            .await?;
+            let mut cmd = subscription_command(self.provider, &self.binary);
+            let mut input = CliInput::attach(&mut cmd, stdin_payload.as_deref())?;
             cmd.args(&args)
-                .current_dir(&self.workspace)
-                .stdin(if stdin_payload.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
+                .current_dir(self.workspace.as_ref().unwrap_or(&temp_dir.path))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             unsafe {
@@ -2965,12 +3825,8 @@ impl super::AgentModelBackend for CliModelBackend {
                     self.binary.display()
                 )
             })?;
+            drop(cmd);
             let pgid = child.id() as libc::pid_t;
-            if let Some(payload) = stdin_payload
-                && let Some(mut stdin) = child.stdin.take()
-            {
-                let _ = stdin.write_all(payload.as_bytes());
-            }
 
             let stdout = child
                 .stdout
@@ -3004,9 +3860,14 @@ impl super::AgentModelBackend for CliModelBackend {
             let start = Instant::now();
             let timeout = Duration::from_secs(300);
 
-            let consume_line =
+            let mut agy = AgyStream::default();
+            let mut consume_line =
                 |provider: ProviderKind, line: &str, acc: &mut String, fallback: &mut String| {
-                    if provider == ProviderKind::CodexCli {
+                    if provider == ProviderKind::AgyCli && stdin_payload.is_some() {
+                        if let Ok(frame) = serde_json::from_str::<Value>(line) {
+                            agy.consume(&frame, acc, &mut |_| {});
+                        }
+                    } else if provider == ProviderKind::CodexCli {
                         let trimmed = line.trim();
                         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                             let kind = v["type"].as_str().unwrap_or("");
@@ -3080,7 +3941,8 @@ impl super::AgentModelBackend for CliModelBackend {
                         .and_then(|h| h.join().ok())
                         .unwrap_or_default();
                     if !status.success() {
-                        let detail = err_lines.join("\n");
+                        let diagnostics = err_lines.join("\n");
+                        let detail = cli_diagnostic(self.provider, &diagnostics);
                         bail!(
                             "{} завершился с ошибкой ({status}){}",
                             self.provider.label_ru(),
@@ -3100,7 +3962,10 @@ impl super::AgentModelBackend for CliModelBackend {
                         self.provider.label_ru()
                     );
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(input.pump(25)).await;
+            }
+            if let Some(detail) = agy.failure() {
+                bail!("Antigravity CLI: {detail}");
             }
 
             if self.provider == ProviderKind::CodexCli
@@ -3273,7 +4138,7 @@ mod provider_model_tests {
         seed_agy_models_cache(parsed);
         assert_eq!(
             resolve_agy_model_for_effort("gemini-4-neon", ReasoningEffort::XHigh),
-            "gemini-4-neon-high"
+            "gemini-4-neon"
         );
         assert_eq!(
             resolve_agy_model_for_effort("gemini-4-neon", ReasoningEffort::Medium),
@@ -3283,5 +4148,349 @@ mod provider_model_tests {
             resolve_agy_model_for_effort("gemini-4-neon", ReasoningEffort::Low),
             "gemini-4-neon-low"
         );
+        assert_eq!(
+            resolve_agy_model_for_native_effort("gemini-4-neon", Some("high")),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            resolve_agy_model_for_native_effort("gemini-4-neon", Some("ultra")),
+            "gemini-4-neon"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_model_backend_applies_live_effort_changes_across_codex_and_claude() {
+        use crate::agent::{AgentModelBackend, LiveEffortControl};
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_log = dir.path().join("args.log");
+        let script = dir.path().join("mock-cli.sh");
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\necho '{{\"thought\":\"t\",\"tool_calls\":[],\"final_answer\":\"ok\"}}'\n",
+            args_log.display()
+        );
+        std::fs::write(&script, body).expect("write mock");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        // CodexCli с метаданными из каталога: поддержка ultra и live-смена с low на ultra.
+        let codex_json = r#"{"models":[{"slug":"gpt-mock-astra","display_name":"Mock Astra","description":"test","priority":1,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"ultra"}],"default_reasoning_level":"low"}]}"#;
+        parse_codex_models_json(codex_json);
+
+        let live = LiveEffortControl::new(Some("low".to_string()));
+        let mut codex = CliModelBackend::with_binary(
+            ProviderKind::CodexCli,
+            script.clone(),
+            Some("gpt-mock-astra".to_string()),
+            ReasoningEffort::Auto,
+            dir.path().to_path_buf(),
+            true,
+        )
+        .expect("codex")
+        .with_live_effort(live.clone());
+
+        let cancel = Cancel::default();
+        let msgs = vec![json!({"role": "user", "content": "ping"})];
+        let mut sink = |_e: crate::sse::StreamEvent| {};
+        codex
+            .turn(&msgs, &[], 64, &cancel, &mut sink)
+            .await
+            .expect("codex turn 1");
+
+        live.set(Some("ultra".to_string()));
+        codex
+            .turn(&msgs, &[], 64, &cancel, &mut sink)
+            .await
+            .expect("codex turn 2");
+
+        // ClaudeCli с нативным уровнем max и неподдерживаемым ultra (должен отбрасываться).
+        let mut claude = CliModelBackend::with_binary(
+            ProviderKind::ClaudeCli,
+            script.clone(),
+            Some("claude-opus-4-6".to_string()),
+            ReasoningEffort::Auto,
+            dir.path().to_path_buf(),
+            true,
+        )
+        .expect("claude")
+        .with_native_effort(Some("max".to_string()));
+        claude
+            .turn(&msgs, &[], 64, &cancel, &mut sink)
+            .await
+            .expect("claude turn 1");
+        claude.set_reasoning_effort(Some("ultra".to_string()));
+        claude
+            .turn(&msgs, &[], 64, &cancel, &mut sink)
+            .await
+            .expect("claude turn 2 (unsupported ultra dropped)");
+
+        let logged = std::fs::read_to_string(&args_log).expect("read log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("model_reasoning_effort=\"low\""));
+        assert!(lines[1].contains("model_reasoning_effort=\"ultra\""));
+        assert!(lines[2].contains("--effort max"));
+        assert!(!lines[3].contains("--effort"));
+    }
+
+    #[test]
+    fn capability_registry_respects_local_only_and_requirements() {
+        let mut caps = probe_providers();
+        assert_eq!(caps.len(), 8);
+        for c in &mut caps {
+            c.available = true;
+        }
+        let local = select_capable_providers(
+            &caps,
+            &CapabilityRequirements {
+                local_only: true,
+                needs_tools: true,
+                needs_vision: true,
+                needs_structured_output: true,
+                min_context_tokens: 16_384,
+            },
+        );
+        assert!(local.contains(&ProviderKind::LocalLlama));
+        assert!(local.contains(&ProviderKind::OllamaLocal));
+        assert!(!local.contains(&ProviderKind::OpenAiCompat));
+        assert!(!local.contains(&ProviderKind::AnthropicApi));
+        assert!(!local.contains(&ProviderKind::GeminiApi));
+        assert!(!local.contains(&ProviderKind::CodexCli));
+
+        let large_ctx = select_capable_providers(
+            &caps,
+            &CapabilityRequirements {
+                local_only: false,
+                needs_tools: true,
+                needs_vision: false,
+                needs_structured_output: false,
+                min_context_tokens: 150_000,
+            },
+        );
+        assert!(!large_ctx.contains(&ProviderKind::LocalLlama));
+        assert!(large_ctx.contains(&ProviderKind::AnthropicApi));
+        assert!(large_ctx.contains(&ProviderKind::GeminiApi));
+        assert!(large_ctx.contains(&ProviderKind::CodexCli));
+    }
+
+    #[test]
+    fn agy_sends_one_user_frame_over_stdin_without_prompt_in_argv() {
+        let prompt = "тест\\n\"ответ\"\nследующая строка";
+        let mut args = vec!["--output-format".into(), "stream-json".into()];
+        let body = agy_input(Path::new("/usr/bin/agy"), &mut args, prompt).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json"
+            ]
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat", "mock-agy"])
+            .args(&args)
+            .stdout(Stdio::piped());
+        let mut input = CliInput::attach(&mut cmd, Some(&body)).unwrap();
+        let child = cmd.spawn().unwrap();
+        drop(cmd);
+        input.pump(10);
+        drop(input);
+        let frame = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        assert_eq!(frame.lines().count(), 1);
+        assert!(frame.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame).unwrap(),
+            serde_json::json!({"event":"user","message":{"content":prompt}})
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaps_stalled_cli_even_with_full_stdin() {
+        use crate::agent::AgentModelBackend;
+        use std::os::unix::fs::PermissionsExt;
+
+        for delegated in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("mock-stalled-cli");
+            let pid_file = dir.path().join("pid");
+            std::fs::write(&script, "#!/bin/sh\necho $$ > pid\nexec sleep 6\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cancel = Cancel::default();
+            let prompt = "x".repeat(2 * 1024 * 1024);
+            let stop = async {
+                for _ in 0..200 {
+                    if pid_file.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancel.cancel();
+            };
+            let run = async {
+                if delegated {
+                    let result = run_codex_cli_with_binary(
+                        &script,
+                        CodexCliConfig {
+                            workspace: dir.path().to_owned(),
+                            prompt,
+                            policy: AgentPolicy::ReadOnly,
+                            external_consent: true,
+                            model: None,
+                        },
+                        &cancel,
+                        &ApprovalGate::deny_all(),
+                        |_| {},
+                    )
+                    .await
+                    .unwrap();
+                    assert!(result.cancelled);
+                } else {
+                    let mut backend = CliModelBackend::with_binary(
+                        ProviderKind::CodexCli,
+                        script,
+                        None,
+                        ReasoningEffort::Auto,
+                        dir.path().to_owned(),
+                        true,
+                    )
+                    .unwrap();
+                    let messages = [serde_json::json!({"role":"user","content":prompt})];
+                    let result = backend.turn(&messages, &[], 32, &cancel, &mut |_| {}).await;
+                    assert!(result.is_err_and(|e| e.to_string().contains("Остановлено")));
+                }
+            };
+            let start = Instant::now();
+            tokio::join!(run, stop);
+            assert!(start.elapsed() < Duration::from_secs(3));
+            let pid = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            assert!(!crate::platform::process_alive(pid));
+        }
+    }
+
+    #[test]
+    fn agy_stream_ignores_non_response_steps_and_requires_terminal_success() {
+        let mut agy = AgyStream::default();
+        let mut text = String::new();
+        let mut stream = String::new();
+        let mut emit = |event| {
+            if let AgentStreamEvent::TextDelta(delta) = event {
+                stream.push_str(&delta);
+            }
+        };
+        for frame in [
+            serde_json::json!({"event":"init"}),
+            serde_json::json!({"event":"step_update","step_update":{"step_type":"user_input","text_delta":"hidden"}}),
+            serde_json::json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Ответ"}}),
+        ] {
+            agy.consume(&frame, &mut text, &mut emit);
+        }
+        assert!(agy.failure().is_some());
+        agy.consume(&serde_json::json!({"event":"result","result":{"status":"SUCCESS","response":"Ответ!"}}),&mut text,&mut emit);
+        assert!(agy.failure().is_none());
+        assert_eq!(stream, "Ответ!");
+        assert_eq!(text, stream);
+        let mut failed = AgyStream::default();
+        failed.consume(&serde_json::json!({"event":"result","result":{"status":"ERROR","error":"429 private@example.com"}}),&mut text,&mut |_|{});
+        assert_eq!(
+            failed.failure(),
+            Some("rate_limit: исчерпан лимит подписки")
+        );
+    }
+
+    #[test]
+    fn cli_subscription_launch_does_not_inherit_secrets_or_endpoint_overrides() {
+        for kind in [ProviderKind::CodexCli, ProviderKind::AgyCli] {
+            // No mutation of the test runner's global environment.
+            let mut cmd = Command::new("unused");
+            let forbidden = [
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "GEMINI_API_KEY",
+                "AGY_ADC_AUTH",
+                "OPENAI_BASE_URL",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "LD_PRELOAD",
+                "NODE_OPTIONS",
+            ];
+            for key in forbidden {
+                cmd.env(key, "sentinel");
+            }
+            configure_subscription_env(kind, &mut cmd);
+            assert!(
+                cmd.get_envs()
+                    .all(|(key, _)| !forbidden.iter().any(|k| key == *k))
+            );
+            let detail = cli_diagnostic(kind, "429 rate_limit private@example.com");
+            assert!(detail.contains("rate_limit") && !detail.contains("private"));
+        }
+        let mut codex = Vec::new();
+        codex_subscription_args(&mut codex);
+        assert!(codex.iter().any(|a| a == "forced_login_method='chatgpt'"));
+        let mut agy = Vec::new();
+        agy_subscription_args(&mut agy);
+        let settings: Value = serde_json::from_str(agy.last().unwrap()).unwrap();
+        assert_eq!(settings["useG1Credits"], false);
+        assert_eq!(settings["modelProvider"], "");
+        assert_eq!(settings["toolPermission"], "strict");
+    }
+
+    #[test]
+    fn probe_subscription_auth_detects_logged_in_and_logged_out_without_leaking_email() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, body).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let codex_bin = make_script(
+            "codex",
+            "#!/bin/sh\necho 'Logged in using ChatGPT'\nexit 0\n",
+        );
+        let codex = probe_subscription_auth_with_binary(ProviderKind::CodexCli, Some(&codex_bin));
+        assert!(codex.installed);
+        assert_eq!(codex.authenticated, Some(true));
+        assert_eq!(codex.summary_ru, "авторизован (ChatGPT)");
+        let api = make_script(
+            "api-codex",
+            "#!/bin/sh\necho 'Logged in using an API key - private'\n",
+        );
+        let probe = probe_subscription_auth_with_binary(ProviderKind::CodexCli, Some(&api));
+        assert_eq!(probe.authenticated, Some(false));
+        assert!(!probe.summary_ru.contains("private"));
+
+        let agy_bin = make_script(
+            "agy",
+            "#!/bin/sh\necho 'Signed in as secret@example.com (Google OAuth).'\nexit 0\n",
+        );
+        let agy = probe_subscription_auth_with_binary(ProviderKind::AgyCli, Some(&agy_bin));
+        assert!(agy.installed);
+        assert_eq!(agy.authenticated, Some(true));
+        assert!(!agy.summary_ru.contains("secret@example.com"));
+        assert_eq!(agy.summary_ru, "авторизован (Google OAuth)");
+
+        let claude_bin = make_script("claude", "#!/bin/sh\necho 'Not logged in'\nexit 1\n");
+        let claude =
+            probe_subscription_auth_with_binary(ProviderKind::ClaudeCli, Some(&claude_bin));
+        assert!(claude.installed);
+        assert_eq!(claude.authenticated, Some(false));
+        assert!(claude.summary_ru.contains("kaic auth claude"));
+
+        let missing = probe_subscription_auth_with_binary(ProviderKind::ClaudeCli, None);
+        assert!(!missing.installed);
+        assert_eq!(missing.authenticated, None);
     }
 }

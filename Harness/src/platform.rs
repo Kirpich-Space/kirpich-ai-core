@@ -3,6 +3,65 @@
 //! но НЕ тестировалась на живой FreeBSD-машине — в отчётах честно маркируется как unverified/unavailable.
 
 use anyhow::Result;
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlatformInfo {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub target_env: &'static str,
+    pub has_procfs: bool,
+    pub verified_runtime: bool,
+    pub notes: &'static str,
+}
+
+/// Честный паспорт совместимости текущей сборки ОС (без преувеличения поддержки BSD/musl).
+pub fn platform_info() -> PlatformInfo {
+    let has_procfs = std::path::Path::new("/proc/self/stat").exists();
+    let target_env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        "other"
+    };
+    let verified_runtime = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(target_env = "gnu", target_env = "musl")
+    ));
+    let notes = if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        "Linux x86_64 (glibc) — основной проверенный runtime; init-система не требуется (подходит для Artix/runit и Void)."
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        "Linux x86_64 (musl, static-pie) — собран и нативно проверен на Linux x86_64 (Artix/Alpine/Chimera/Void-musl)."
+    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+        "Linux musl (non-x86_64) — переносимый POSIX-путь; runtime на этой архитектуре не запускался."
+    } else if cfg!(target_os = "freebsd") {
+        "FreeBSD (procctl/sockstat) — реализовано по системным API, проверено cargo check, на живой FreeBSD-машине не запускалось."
+    } else if cfg!(target_os = "netbsd") {
+        "NetBSD — проверено cargo check; проверка владения loopback-сокетом и живой runtime на NetBSD не запускались."
+    } else if cfg!(target_os = "openbsd") {
+        "OpenBSD — статический #[cfg] аудит; целевой rustc target не установлен и на живой OpenBSD не проверялось."
+    } else {
+        "POSIX fallback — экспериментальная совместимость без проверки владения сокетом."
+    };
+    PlatformInfo {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        target_env,
+        has_procfs,
+        verified_runtime,
+        notes,
+    }
+}
 
 /// Назначает дочернему процессу сигнал `SIGTERM` при завершении родителя.
 /// Безопасно вызывать внутри `CommandExt::pre_exec` после `fork()`.
@@ -133,7 +192,19 @@ pub fn listener_owned_by(pid: u32, port: u16) -> Result<bool> {
         }
         Ok(false)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    {
+        let _ = (pid, port);
+        anyhow::bail!(
+            "Проверка владения loopback-сокетом на OpenBSD/NetBSD требует целевой реализации через fstat/sockstat и не проверена"
+        )
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
     {
         let _ = (pid, port);
         anyhow::bail!("Проверка владения loopback-сокетом не реализована для этой ОС")
@@ -148,5 +219,22 @@ mod tests {
     fn process_alive_reports_self_and_rejects_pid_zero() {
         assert!(process_alive(std::process::id()));
         assert!(!process_alive(0));
+    }
+
+    #[test]
+    fn platform_info_reports_honest_compatibility() {
+        let info = platform_info();
+        assert!(!info.os.is_empty());
+        assert!(!info.arch.is_empty());
+        assert!(!info.notes.is_empty());
+        if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(target_env = "gnu", target_env = "musl")
+        )) {
+            assert!(info.verified_runtime);
+        } else {
+            assert!(!info.verified_runtime);
+        }
     }
 }

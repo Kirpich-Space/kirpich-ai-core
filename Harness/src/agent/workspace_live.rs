@@ -713,8 +713,13 @@ pub fn probe_os_input_backends() -> Vec<OsInputBackendCapabilities> {
             },
             freebsd_status: FeatureStatus::Unavailable,
             notes: if uinput_writable {
+                let takeover = if super::dynamic_desktop::probe_physical_input_readable() {
+                    "physical takeover evdev active"
+                } else {
+                    "focus-drift takeover active (add user to `input` for evdev read)"
+                };
                 format!(
-                    "/dev/uinput доступен на запись (Artix/Linux evdev, {}{}{}); при включённом динамическом режиме агент управляет реальным курсором и клавиатурой через инструмент os_input (Esc мгновенно уничтожает устройство).",
+                    "/dev/uinput доступен на запись (Artix/Linux evdev, {}{}{}); Dynamic Mode 2.0 (observe + AT-SPI2 + drag_drop + clipboard + dry_run, {takeover}). Esc мгновенно уничтожает устройство.",
                     if has_wayland { "Wayland" } else if has_x11 { "X11" } else { "TTY" },
                     if desktop.is_empty() { "" } else { " / " },
                     desktop

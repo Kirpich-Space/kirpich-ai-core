@@ -1,0 +1,41 @@
+{
+  "unsloth/Muse-Glimmer-1.5-30B-GGUF": {
+    "context": 65536,
+    "cache": "q4_0",
+    "threads": 8,
+    "flags": [
+      "-b",
+      "2048",
+      "-ub",
+      "128",
+      "--poll",
+      "100",
+      "--reasoning",
+      "auto",
+      "--jinja",
+      "-lm",
+      "none",
+      "--no-host",
+      "--spec-type",
+      "draft-dflash2",
+      "--spec-draft-n-max",
+      "7",
+      "--spec-draft-p-min",
+      "0.0",
+      "--spec-draft-sampling",
+      "probabilistic",
+      "--spec-draft-ngl",
+      "0",
+      "--spec-draft-threads",
+      "8",
+      "--spec-draft-n-ubatch",
+      "32",
+      "-tb",
+      "8",
+      "--fit",
+      "off",
+      "-ngl",
+      "23"
+    ]
+  }
+}

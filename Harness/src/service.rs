@@ -2,9 +2,9 @@
 use crate::{
     agent::{
         AgentEvent, AgentLimits, AgentPolicy, AgentStreamEvent, AnthropicApiBackend,
-        ApprovalDecision, ApprovalGate, ContextMetrics, ExecPolicy, ManagedServerBackend,
-        OllamaBackend, OpenAiCompatBackend, PendingApproval, ProviderKind, SubtaskRecord,
-        run_agent_with_backend, run_agent_with_policies,
+        ApprovalDecision, ApprovalGate, ContextMetrics, ExecPolicy, GeminiApiBackend,
+        ManagedServerBackend, OllamaBackend, OpenAiCompatBackend, PendingApproval, ProviderKind,
+        SubtaskRecord, resolve_api_auth, run_agent_with_backend, run_agent_with_policies,
     },
     catalog::{Model, ModelKind},
     kaic::{KaicClient, Secret, Task, TaskPhase, task_phase},
@@ -236,7 +236,7 @@ impl Worker {
                   server_timings = Some((tokens, tps, seconds));
                 }
                 StreamEvent::Limit=>limited=true,
-                StreamEvent::ToolCallDelta{..} | StreamEvent::ToolCallsDone | StreamEvent::Done=>{}
+                StreamEvent::InferenceStats(_) | StreamEvent::ToolCallDelta{..} | StreamEvent::ToolCallsDone | StreamEvent::Done=>{}
               }).await?;
               if let Some((tokens, tps, seconds)) = server_timings {
                 emit(Event::Metrics{chat, tokens, tps, seconds});
@@ -300,13 +300,18 @@ impl Worker {
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 ProviderKind::OpenAiCompat => {
-                  let api_key = crate::agent::resolve_api_key_for_endpoint(provider, &endpoint, None);
-                  let mut backend = OpenAiCompatBackend::new(&endpoint, model, api_key, external_consent)?;
+                  let auth = resolve_api_auth(provider, &endpoint, None, None);
+                  let mut backend = OpenAiCompatBackend::new(&endpoint, model, None, external_consent)?.with_auth(auth);
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 ProviderKind::AnthropicApi => {
-                  let api_key = crate::agent::resolve_api_key_for_endpoint(provider, &endpoint, None).unwrap_or_default();
-                  let mut backend = AnthropicApiBackend::new(&endpoint, model, api_key, external_consent)?;
+                  let auth = resolve_api_auth(provider, &endpoint, None, None);
+                  let mut backend = AnthropicApiBackend::new_with_auth(&endpoint, model, auth, external_consent)?;
+                  run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
+                }
+                ProviderKind::GeminiApi => {
+                  let auth = resolve_api_auth(provider, &endpoint, None, None);
+                  let mut backend = GeminiApiBackend::new(&endpoint, model, auth, external_consent)?;
                   run_agent_with_policies(&mut backend, &workspace, &task, &prior_messages, policy, exec_policy, limits, &c, &gate, &mut sink).await
                 }
                 other => bail!("Неожиданный HTTP-провайдер агента: {}", other.label_ru()),
@@ -326,7 +331,8 @@ impl Worker {
                 crate::agent::ReasoningEffort::Auto,
                 workspace.clone(),
                 external_consent,
-              ) {
+              )
+              .map(crate::agent::CliModelBackend::for_subscription) {
                 Ok(mut backend) => {
                   let mut limits = AgentLimits::unlimited();
                   limits.dynamic_interaction_enabled = dynamic_interaction;
@@ -554,6 +560,10 @@ fn forward_agent_stream(chat: Uuid, ev: AgentStreamEvent, emit: &dyn Fn(Event)) 
             emit(Event::AgentEvent(chat, e));
         }
         AgentStreamEvent::Subtask(st) => emit(Event::Subtask(chat, st)),
+        AgentStreamEvent::SwarmUpdate(snap) => emit(Event::Status(format!(
+            "Swarm: волна {}/{}",
+            snap.wave_current, snap.wave_total
+        ))),
         AgentStreamEvent::SeatUpdate(seat) => emit(Event::SeatUpdate(chat, seat)),
         AgentStreamEvent::ContextUsage(m) => emit(Event::ContextUsage(chat, m)),
         AgentStreamEvent::ApprovalNeeded(req) => emit(Event::ApprovalNeeded(chat, req)),

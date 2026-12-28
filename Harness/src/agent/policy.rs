@@ -130,6 +130,10 @@ pub enum IsolationLevel {
     /// Файловые операции ограничены workspace на уровне ядра (`openat` + `O_NOFOLLOW`).
     #[default]
     WorkspaceFdNoFollow,
+    /// OS-sandbox Linux (bubblewrap: read-only rootfs, запись только в workspace/tmpfs, изолированная сеть).
+    LinuxBubblewrap,
+    /// OS-sandbox Linux (ядерный LSM Landlock: запись ограничена workspace/tmp).
+    LinuxLandlock,
     /// Реальный OS-sandbox отсутствует: процесс исполняется с правами текущего пользователя.
     NoneUserPrivileges,
     /// Изоляция обеспечивается внешним CLI (например, `codex --sandbox`).
@@ -140,8 +144,53 @@ impl IsolationLevel {
     pub fn label_ru(self) -> &'static str {
         match self {
             Self::WorkspaceFdNoFollow => "workspace (kernel openat O_NOFOLLOW)",
+            Self::LinuxBubblewrap => {
+                "OS-sandbox (Linux bubblewrap: ro-root + workspace + без сети)"
+            }
+            Self::LinuxLandlock => "OS-sandbox (Linux Landlock LSM: запись в workspace/tmp)",
             Self::NoneUserPrivileges => "НЕТ OS-SANDBOX (права текущего пользователя)",
             Self::ExternalCliSandbox => "sandbox внешнего CLI",
+        }
+    }
+
+    pub fn is_os_enforced(self) -> bool {
+        matches!(
+            self,
+            Self::LinuxBubblewrap | Self::LinuxLandlock | Self::ExternalCliSandbox
+        )
+    }
+}
+
+/// Режим принудительной OS-изоляции команд (`run_check`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Автоматически выбирает лучший доступный механизм (`bubblewrap` -> `landlock`), иначе честный fallback без скрытия.
+    #[default]
+    Auto,
+    /// Требует реального OS-sandbox (`bubblewrap` или `Landlock`); если недоступен — команда отклоняется fail-closed.
+    Required,
+    /// Отключает OS-изоляцию (используется в `Unrestricted` или при явном выборе пользователя).
+    Disabled,
+}
+
+impl SandboxMode {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "required" | "strict" | "enforce" => Ok(Self::Required),
+            "disabled" | "off" | "none" => Ok(Self::Disabled),
+            other => {
+                bail!("Неизвестный режим OS-sandbox «{other}» (ожидалось: auto, required, off)")
+            }
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Auto => "auto (bubblewrap/landlock при наличии)",
+            Self::Required => "required (строго с OS-sandbox)",
+            Self::Disabled => "off (отключено)",
         }
     }
 }
@@ -232,10 +281,14 @@ impl WorkspaceGuard {
                 .with_context(|| format!("Каталог недоступен или является symlink: {raw}"))?;
         }
         let leaf = segs.last().unwrap();
-        let file_fd = openat_file_nofollow(dir_fd.as_raw_fd(), leaf, libc::O_RDONLY, 0)
-            .with_context(|| {
-                format!("Не удалось безопасно открыть файл (symlink запрещён): {raw}")
-            })?;
+        // O_NONBLOCK prevents waiting on a FIFO before fstat can reject it.
+        let file_fd = openat_file_nofollow(
+            dir_fd.as_raw_fd(),
+            leaf,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )
+        .with_context(|| format!("Не удалось безопасно открыть файл (symlink запрещён): {raw}"))?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(file_fd.as_raw_fd(), &mut st) } != 0 {
             bail!(
@@ -361,6 +414,57 @@ impl WorkspaceGuard {
             libc::fsync(dir_fd.as_raw_fd());
         }
         Ok(segs.join("/"))
+    }
+
+    /// Безопасно удаляет обычный файл (не symlink и не каталог) внутри workspace через `openat` + `unlinkat`.
+    pub fn unlink_file_no_follow(&self, raw: &str) -> Result<bool> {
+        let segs = self.relative_segments(raw, true)?;
+        if segs.is_empty() {
+            bail!("Ожидался путь к файлу, а не корень workspace");
+        }
+        let mut dir_fd = open_root_dir(&self.root)?;
+        for seg in &segs[..segs.len() - 1] {
+            match openat_dir_nofollow(dir_fd.as_raw_fd(), seg, false) {
+                Ok(next) => dir_fd = next,
+                Err(_) => return Ok(false),
+            }
+        }
+        let leaf = segs.last().unwrap();
+        let c_leaf = to_cstring(leaf)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            bail!("Ошибка проверки файла при удалении {raw}: {err}");
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            bail!("Удаление запрещено: цель является symlink ({raw})");
+        }
+        if ftype != libc::S_IFREG {
+            bail!("Удаление запрещено: цель не является обычным файлом ({raw})");
+        }
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            bail!("Не удалось удалить файл {raw}: {err}");
+        }
+        unsafe {
+            libc::fsync(dir_fd.as_raw_fd());
+        }
+        Ok(true)
     }
 
     pub fn relative_segments(&self, raw: &str, for_write: bool) -> Result<Vec<String>> {
@@ -951,6 +1055,11 @@ pub fn is_sensitive_path(path: &Path, workspace_root: &Path, for_write: bool) ->
                 | ".netrc"
                 | ".env"
                 | "auth.json"
+                | "oauth-clients.json"
+                | "oauth-tokens.json"
+                | "subscription-go.json"
+                | "subscription-codex.json"
+                | "subscription-agy.json"
                 | "credentials"
                 | "credentials.json"
                 | "secrets"
@@ -966,7 +1075,10 @@ pub fn is_sensitive_path(path: &Path, workspace_root: &Path, for_write: bool) ->
         ) {
             return true;
         }
-        if seg.starts_with(".env.") {
+        if seg.starts_with(".env.")
+            || seg.starts_with(".subscription-") && seg.contains(".json.tmp.")
+            || seg.starts_with(".oauth-") && seg.contains(".json.tmp.")
+        {
             return true;
         }
         if seg == ".git" {

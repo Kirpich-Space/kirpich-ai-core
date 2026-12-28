@@ -185,6 +185,7 @@ pub fn build_router(state: AppState, token: crate::control_auth::ControlToken) -
         .route("/backend", get(inference_backend))
         .route("/models/:name/temperature", post(set_model_temperature))
         .route("/status", get(status))
+        .route("/runtime-capabilities", get(runtime_capabilities))
         // Порядок слоёв важен. `route_layer` с проверкой токена — ВНУТРИ,
         // CORS — СНАРУЖИ: браузер шлёт preflight `OPTIONS` без заголовка
         // `Authorization`, и отвечать на него должен CORS, а не 401.
@@ -2274,6 +2275,175 @@ async fn status(State(state): State<AppState>) -> Json<StatusDto> {
     })
 }
 
+#[derive(Serialize)]
+struct DetectedLspServerDto {
+    language_id: &'static str,
+    program: &'static str,
+    path: Option<String>,
+    available: bool,
+}
+
+#[derive(Serialize)]
+struct RuntimeCapabilitiesDto {
+    os: &'static str,
+    arch: &'static str,
+    target_env: &'static str,
+    bwrap_available: bool,
+    bwrap_path: Option<String>,
+    landlock_available: bool,
+    active_isolation: &'static str,
+    sandbox_sensitive_masking: bool,
+    project_intelligence: bool,
+    adaptive_swarm: bool,
+    workflow_modes: Vec<&'static str>,
+    routing_policies: Vec<&'static str>,
+    lsp_servers: Vec<DetectedLspServerDto>,
+    engineering_toolchains: Vec<DetectedLspServerDto>,
+    harness_binary: Option<String>,
+    docs_fetch_ssrf_guard: bool,
+    isolated_multi_agent_waves: bool,
+    async_background_jobs: bool,
+    reversible_transactions: bool,
+    verification_engine: bool,
+    cpu_inference_autotuning: bool,
+    ecosystem_contracts: Vec<&'static str>,
+}
+
+fn find_exe_in_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&cand) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (meta.permissions().mode() & 0o111) == 0 {
+                        continue;
+                    }
+                }
+                return Some(cand.display().to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn runtime_capabilities() -> Json<RuntimeCapabilitiesDto> {
+    let target_env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        "other"
+    };
+
+    let bwrap_path = find_exe_in_path("bwrap");
+    let bwrap_available = bwrap_path.is_some();
+
+    #[cfg(target_os = "linux")]
+    let landlock_available = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .map(|s| s.split(',').any(|p| p.trim() == "landlock"))
+        .unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let landlock_available = false;
+
+    let active_isolation = if bwrap_available {
+        "linux_bubblewrap"
+    } else if landlock_available {
+        "linux_landlock"
+    } else {
+        "none_user_privileges"
+    };
+
+    let lsp_servers = [
+        ("rust", "rust-analyzer"),
+        ("c_cpp", "clangd"),
+        ("python", "pyright-langserver"),
+        ("typescript", "typescript-language-server"),
+        ("go", "gopls"),
+    ]
+    .into_iter()
+    .map(|(language_id, program)| {
+        let path = find_exe_in_path(program);
+        DetectedLspServerDto {
+            language_id,
+            program,
+            available: path.is_some(),
+            path,
+        }
+    })
+    .collect();
+
+    let harness_binary = find_exe_in_path("kaic").or_else(|| {
+        std::env::var_os("HOME").and_then(|home| {
+            let p = std::path::PathBuf::from(home).join(".local/opt/kaic/kaic");
+            p.is_file().then(|| p.display().to_string())
+        })
+    });
+
+    let engineering_toolchains = [
+        ("rust", "cargo"),
+        ("c_cpp", "gcc"),
+        ("c_cpp", "clang"),
+        ("build", "cmake"),
+        ("systems", "zig"),
+        ("python", "python3"),
+        ("debugger", "gdb"),
+        ("vm", "qemu-system-x86_64"),
+        ("embedded", "openocd"),
+    ]
+    .into_iter()
+    .map(|(language_id, program)| {
+        let path = find_exe_in_path(program);
+        DetectedLspServerDto {
+            language_id,
+            program,
+            available: path.is_some(),
+            path,
+        }
+    })
+    .collect();
+
+    Json(RuntimeCapabilitiesDto {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        target_env,
+        bwrap_available,
+        bwrap_path,
+        landlock_available,
+        active_isolation,
+        sandbox_sensitive_masking: bwrap_available || landlock_available,
+        project_intelligence: true,
+        adaptive_swarm: true,
+        workflow_modes: vec!["fast", "deep", "swarm", "local", "review", "engineering"],
+        routing_policies: vec![
+            "maximum_quality",
+            "minimum_cost",
+            "minimum_latency",
+            "local_only",
+            "cloud_only",
+            "balanced",
+        ],
+        lsp_servers,
+        engineering_toolchains,
+        harness_binary,
+        docs_fetch_ssrf_guard: true,
+        isolated_multi_agent_waves: true,
+        async_background_jobs: true,
+        reversible_transactions: true,
+        verification_engine: true,
+        cpu_inference_autotuning: true,
+        ecosystem_contracts: vec![
+            "kaic-studio-v1",
+            "kaic-embed-v1",
+            "kaic-kap-v1",
+            "kaic-systems-v1",
+            "klinker-gguf-v1",
+        ],
+    })
+}
+
 // --- Ошибки API ---
 
 /// Единая обёртка ошибок для обработчиков: либо "не найдено" (404),
@@ -3266,6 +3436,60 @@ mod tests {
 
         let reason = assemble_render_plan(entries).expect_err("нечем делать титры");
         assert!(reason.contains("атрибуции"), "причина: {reason}");
+    }
+
+    #[tokio::test]
+    async fn runtime_capabilities_requires_auth_and_reports_harness_surface() {
+        const CAP_TOKEN: &str = "runtime-cap-test-token-12345";
+        let (state, dir) = pipeline_fixture(50);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = build_router(
+            state,
+            crate::control_auth::ControlToken::for_test(CAP_TOKEN),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let unauth = client
+            .get(format!("{base}/runtime-capabilities"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = client
+            .get(format!("{base}/runtime-capabilities"))
+            .bearer_auth(CAP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body: serde_json::Value = authed.json().await.unwrap();
+        assert_eq!(body["docs_fetch_ssrf_guard"], serde_json::json!(true));
+        assert_eq!(body["isolated_multi_agent_waves"], serde_json::json!(true));
+        assert_eq!(body["project_intelligence"], serde_json::json!(true));
+        assert_eq!(body["adaptive_swarm"], serde_json::json!(true));
+        assert!(body["workflow_modes"].is_array());
+        assert!(body["routing_policies"].is_array());
+        assert!(body["engineering_toolchains"].is_array());
+        assert_eq!(body["async_background_jobs"], serde_json::json!(true));
+        assert_eq!(body["reversible_transactions"], serde_json::json!(true));
+        assert_eq!(body["verification_engine"], serde_json::json!(true));
+        assert_eq!(body["cpu_inference_autotuning"], serde_json::json!(true));
+        assert!(body["ecosystem_contracts"].is_array());
+        assert!(body["lsp_servers"].is_array());
+        assert!(body["os"].is_string());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -1227,12 +1227,21 @@ async fn file_policy_and_exec_policy_are_independent_and_real_make_build_works()
     // Подтверждение запрашивалось ТОЛЬКО для run_check (make), а не для write_file!
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, "run_check");
-    assert_eq!(seen[0].1, IsolationLevel::NoneUserPrivileges);
-    assert!(
-        seen[0].2.contains("правами текущего пользователя"),
-        "Предупреждение должно честно указывать запуск кода с правами пользователя: {}",
-        seen[0].2
-    );
+    let expected_iso = kaic_harness::agent::probe_sandbox().active_isolation;
+    assert_eq!(seen[0].1, expected_iso);
+    if expected_iso.is_os_enforced() {
+        assert!(
+            seen[0].2.contains("OS-sandbox"),
+            "Предупреждение должно отражать активный OS-sandbox: {}",
+            seen[0].2
+        );
+    } else {
+        assert!(
+            seen[0].2.contains("правами текущего пользователя"),
+            "Предупреждение должно честно указывать запуск кода с правами пользователя: {}",
+            seen[0].2
+        );
+    }
     assert!(!res.blocked && !res.cancelled);
 
     // Часть 2: exec_policy = SafeInspectOnly отклоняет make, но разрешает git status / ls.
@@ -2872,16 +2881,20 @@ async fn cli_model_backend_runs_inside_kaic_native_harness_and_executes_kaic_too
         &mock_agy,
         format!(
             r##"#!/bin/sh
+case "$PWD" in
+    */kaic-turn-*) ;;
+    *) exit 42 ;;
+esac
 printf '%s\n' "$@" >> "{argv}"
 if [ ! -f "{counter}" ]; then
   echo 1 > "{counter}"
   cat <<'EOF'
-<tool_call>
-{{"name": "write_file", "arguments": {{"path": "hello.c", "content": "#include <stdio.h>\nint main(void) {{ return 0; }}\n"}}}}
-</tool_call>
+{{"status":"SUCCESS","structured_output":{{"text":"","tool_calls":[{{"name":"write_file","arguments_json":"{{\"path\":\"hello.c\",\"content\":\"#include <stdio.h>\\nint main(void) {{ return 0; }}\\n\"}}"}}]}} }}
 EOF
 else
-  echo "Файл hello.c создан через собственный харнес KAIC."
+  cat <<'EOF'
+{{"status":"SUCCESS","structured_output":{{"text":"Файл hello.c создан через собственный харнес KAIC.","tool_calls":[]}}}}
+EOF
 fi
 "##,
             argv = argv_log.display(),
@@ -2899,7 +2912,8 @@ fi
         ws.clone(),
         true,
     )
-    .unwrap();
+    .unwrap()
+    .for_subscription();
 
     let cancel = Cancel::default();
     let approve_all = ApprovalGate::callback(|req| ApprovalDecision {
@@ -2935,9 +2949,9 @@ fi
 
     let logged = std::fs::read_to_string(&argv_log).unwrap();
     assert!(logged.contains("--output-format"));
-    assert!(logged.contains("text"));
-    assert!(logged.contains("--mode"));
-    assert!(logged.contains("plan"));
+    assert!(logged.contains("json"));
+    assert!(!logged.lines().any(|l| l == "--mode"));
+    assert!(logged.contains("--disable-slash-commands"));
     assert!(logged.contains("--json-schema"));
     assert!(logged.contains("--print="));
 }
@@ -3125,4 +3139,1185 @@ async fn unlimited_steps_and_unrestricted_mode_run_beyond_12_steps_and_allow_any
         "full-access-ok"
     );
     assert!(res.final_text.contains("17 шагов"));
+}
+
+#[tokio::test]
+async fn evidence_mode_retries_unverified_completion_and_keeps_file_policy() {
+    use kaic_harness::agent::EvidenceRequirement;
+
+    for (policy, should_write) in [
+        (AgentPolicy::WorkspaceWrite, true),
+        (AgentPolicy::ReadOnly, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let write = sse_tool_call(
+            "save",
+            "write_file",
+            r#"{"path":"note.txt","content":"ok"}"#,
+        );
+        let (endpoint, join) = fixture(vec![
+            Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+            Reply::sse("/v1/chat/completions", sse_text("Готово без инструментов.")),
+            Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+            Reply::sse("/v1/chat/completions", write),
+            Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+            Reply::sse("/v1/chat/completions", sse_text("Задача выполнена.")),
+        ]);
+        let mut backend = LocalHttpBackend::new(endpoint, 8192, "test-model".into());
+        let mut deltas = String::new();
+        let res = run_agent_with_policies(
+            &mut backend,
+            dir.path(),
+            "Создай note.txt с содержимым ok.",
+            &[],
+            policy,
+            ExecPolicy::SafeInspectOnly,
+            AgentLimits {
+                evidence: Some(EvidenceRequirement::Write),
+                ..AgentLimits::default()
+            },
+            &Cancel::default(),
+            &ApprovalGate::deny_all(),
+            |event| {
+                if let AgentStreamEvent::TextDelta(text) = event {
+                    deltas.push_str(&text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let requests = join.join().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(
+            requests[1]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["function"]["name"] != "delegate_subtasks")
+        );
+        assert!(
+            requests[3]["messages"]
+                .to_string()
+                .contains("Выполнение ещё не подтверждено")
+        );
+        assert!(!deltas.contains("Готово без инструментов."));
+        assert_eq!(res.blocked, !should_write);
+        let path = dir.path().join("note.txt");
+        if should_write {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "ok");
+        } else {
+            assert!(!path.exists());
+            assert!(
+                res.final_text
+                    .contains("Выполнение не подтверждено инструментом")
+            );
+            assert!(deltas.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_expectation_recovers_after_incorrect_write_and_blocks_false_completion() {
+    use kaic_harness::agent::FileExpectation;
+
+    let response_path = "/v1/chat/completions";
+    for should_repair in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let guard = WorkspaceGuard::new(workspace).unwrap();
+        std::fs::write(workspace.join("reference.txt"), b"marker-42\n").unwrap();
+        let expectation = FileExpectation::snapshot(&guard, "result.txt", "reference.txt").unwrap();
+        std::fs::write(workspace.join("reference.txt"), b"changed during the run").unwrap();
+        let mut replies = Vec::new();
+        let mut step = |response| {
+            replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1]})));
+            replies.push(Reply::sse(response_path, response));
+        };
+        step(sse_tool_call(
+            "wrong",
+            "write_file",
+            r#"{"path":"result.txt","content":"marker-42"}"#,
+        ));
+        step(sse_text("Готово без проверки."));
+        if should_repair {
+            step(sse_tool_call(
+                "fixed",
+                "write_file",
+                r#"{"path":"result.txt","content":"marker-42\n"}"#,
+            ));
+            step(sse_text("Результат записан."));
+        } else {
+            step(sse_text("Повторно заявляю об успехе."));
+        }
+        let (endpoint, join) = fixture(replies);
+        let mut backend = LocalHttpBackend::new(endpoint, 8192, "test-model".into());
+        let mut stream = String::new();
+        let run = run_agent_with_policies(
+            &mut backend,
+            workspace,
+            "Сохрани результат в result.txt",
+            &[],
+            AgentPolicy::WorkspaceWrite,
+            ExecPolicy::Disabled,
+            AgentLimits {
+                expected_files: vec![expectation],
+                ..AgentLimits::default()
+            },
+            &Cancel::default(),
+            &ApprovalGate::deny_all(),
+            |event| {
+                if let AgentStreamEvent::TextDelta(text) = event {
+                    stream.push_str(&text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let requests = join.join().unwrap();
+        assert!(!requests[1].to_string().contains("marker-42"));
+        let correction = requests[5]["messages"].to_string();
+        assert!(correction.contains("Эталон заканчивается переводом строки."));
+        assert!(!correction.contains("changed during the run"));
+        assert!(!stream.contains("Готово без проверки."));
+        assert_eq!(run.blocked, !should_repair);
+        let result = std::fs::read(workspace.join("result.txt")).unwrap();
+        if should_repair {
+            assert_eq!(result, b"marker-42\n");
+            assert!(
+                run.events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Completed { summary, .. }
+                if summary.contains("совпали с эталоном: 1")))
+            );
+            assert_eq!(stream, "Результат записан.");
+        } else {
+            assert_eq!(result, b"marker-42");
+            assert!(stream.is_empty());
+            assert!(run.final_text.contains("первое расхождение"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn model_learns_a_user_preference_without_a_remember_command() {
+    use kaic_harness::memory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let statement = "I prefer short commit summaries.";
+    let answers = [
+        sse_tool_call(
+            "fabricated",
+            "memory_save",
+            r#"{"key":"commits","scope":"profile","quote":"I prefer long commit summaries."}"#,
+        ),
+        sse_tool_call(
+            "grounded",
+            "memory_save",
+            r#"{"key":"commits","scope":"profile","quote":"I prefer short commit summaries."}"#,
+        ),
+        sse_text("Thanks, I will keep them short."),
+    ];
+    let replies = answers
+        .into_iter()
+        .flat_map(|answer| {
+            [
+                Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+                Reply::sse("/v1/chat/completions", answer),
+            ]
+        })
+        .collect();
+    let (endpoint, join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 8192, "model-api-fixture".into());
+    let run = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        statement,
+        &[],
+        AgentPolicy::ReadOnly,
+        ExecPolicy::Disabled,
+        AgentLimits {
+            memory_data_dir: Some(data.clone()),
+            ..AgentLimits::default()
+        },
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let requests = join.join().unwrap();
+    assert!(requests[1]["tools"].to_string().contains("memory_save"));
+    let saves: Vec<_> = run
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolResult { name, ok, .. } if name == "memory_save" => Some(*ok),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saves, [false, true]);
+    let recalled = memory::recall(&data, dir.path(), "Unrelated follow-up")
+        .unwrap()
+        .unwrap()
+        .content;
+    assert!(recalled.contains(statement));
+    assert!(!recalled.contains("long commit"));
+    memory::command(&data, dir.path(), "global forget learn-commits").unwrap();
+    assert!(
+        memory::recall(&data, dir.path(), "commit")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn local_model_can_choose_memory_after_answering_without_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let statement = "I prefer response summaries first.";
+    let (endpoint, join) = fixture(vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+        Reply::sse("/v1/chat/completions", sse_text("Understood.")),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text(r#"{"index":0,"key":"layout","scope":"profile"}"#),
+        ),
+    ]);
+    let mut backend = LocalHttpBackend::new(endpoint, 8192, "model-api-fixture".into());
+    let run = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        statement,
+        &[],
+        AgentPolicy::ReadOnly,
+        ExecPolicy::Disabled,
+        AgentLimits {
+            memory_data_dir: Some(data.clone()),
+            ..AgentLimits::default()
+        },
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let requests = join.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(run.final_text, "Understood.");
+    let notes = kaic_harness::memory::command(&data, dir.path(), "global list").unwrap();
+    assert!(notes.contains(statement));
+}
+
+#[tokio::test]
+async fn local_qwen4_retries_long_tool_with_more_output_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = "// shader fixture: keep the entire payload
+"
+    .repeat(330);
+    // Even a syntactically complete payload must not execute if the stream stopped at length.
+    let cut = String::from_utf8(sse_tool_call(
+        "cut",
+        "write_file",
+        r#"{"path":"partial.js","content":"do-not-execute"}"#,
+    ))
+    .unwrap()
+    .replace(
+        r#""finish_reason":"tool_calls""#,
+        r#""finish_reason":"length""#,
+    );
+    let full = sse_tool_call(
+        "full",
+        "write_file",
+        &json!({"path":"shader.js","content":good}).to_string(),
+    );
+    let (endpoint, join) = fixture(vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+        Reply::sse("/v1/chat/completions", cut),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+        Reply::sse("/v1/chat/completions", full),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1]})),
+        Reply::sse("/v1/chat/completions", sse_text("Finished.")),
+    ]);
+    let mut backend = LocalHttpBackend::new(endpoint, 12288, "Qwen4-35B-A3B-Q4_K_M.gguf".into());
+    let result = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Create shader.js",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Disabled,
+        AgentLimits::default(),
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(!result.blocked && !result.cancelled);
+    let reqs = join.join().unwrap();
+    assert!(
+        reqs[1].get("max_tokens").is_none(),
+        "initial step still capped: {}",
+        reqs[1]["max_tokens"]
+    );
+    assert!(reqs[3].get("max_tokens").is_none());
+    assert!(reqs[5].get("max_tokens").is_none());
+    assert!(!reqs[3]["messages"].to_string().contains("do-not-execute"));
+    assert!(!dir.path().join("partial.js").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shader.js")).unwrap(),
+        good
+    );
+}
+
+#[test]
+fn run_check_does_not_wait_for_background_output_pipe() {
+    let ws = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let result = agent::tools::exec_run_unrestricted(
+        ws.path(),
+        "sh",
+        &["-c".into(), "sleep 3 & printf done; printf err >&2".into()],
+        &Cancel::default(),
+    )
+    .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "background process held output pipe open"
+    );
+    assert!(
+        result.ok
+            && result.output.contains("stdout:\ndone")
+            && result.output.contains("stderr:\nerr")
+    );
+}
+
+#[test]
+fn run_check_cancel_reaps_foreground_command() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().to_owned();
+    let cancel = Cancel::default();
+    let worker_cancel = cancel.clone();
+    let worker = thread::spawn(move || {
+        agent::tools::exec_run_unrestricted(
+            &root,
+            "sh",
+            &["-c".into(), "echo $$ > leader; sleep 6 & wait".into()],
+            &worker_cancel,
+        )
+    });
+    let path = ws.path().join("leader");
+    let start = Instant::now();
+    let pid: i32 = loop {
+        if let Ok(pid) = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(10));
+    };
+    let start = Instant::now();
+    cancel.cancel();
+    let err = worker.join().unwrap().unwrap_err().to_string();
+    assert!(start.elapsed() < Duration::from_secs(2) && err.contains("Esc"));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[tokio::test]
+async fn llama_context_overflow_is_not_tool_incompatibility() {
+    let body =
+        json!({"error":{"type":"exceed_context_size_error","n_prompt_tokens":12663,"n_ctx":12288}});
+    let mut over = Reply::json("POST", "/v1/chat/completions", body.clone());
+    over.status = 400;
+    let mut old_fallback = Reply::json("POST", "/v1/chat/completions", body);
+    old_fallback.status = 400;
+    let (endpoint, _join) = fixture(vec![
+        Reply::json("POST", "/tokenize", json!({"tokens":[1]})),
+        over,
+        old_fallback,
+    ]);
+    let err = kaic_harness::llama::stream_agent_turn(
+        &endpoint,
+        131072,
+        &[json!({"role":"user","content":"test"})],
+        &[json!({"type":"function","function":{"name":"read_file"}})],
+        1536,
+        &Cancel::default(),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("12663") && text.contains("12288") && !text.contains("не поддерживает"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn step_limit_with_verified_post_edit_check_reports_verified_implementation_incomplete_summary()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("calc.py"), "def add(a, b): return a - b\n").unwrap();
+    std::fs::write(
+        dir.path().join("test_calc.py"),
+        "from calc import add\nassert add(2, 3) == 5\n",
+    )
+    .unwrap();
+
+    // На шаге 1: edit_file, на шаге 2: run_check OK, но на max_steps=2 модель снова просит tool вместо финала.
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "e1",
+                "edit_file",
+                r#"{"path":"calc.py","old_text":"a - b","new_text":"a + b"}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3, 4]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c1",
+                "run_check",
+                r#"{"program":"python3","args":["test_calc.py"]}"#,
+            ),
+        ),
+    ];
+
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 2,
+        ..AgentLimits::default()
+    };
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Исправь calc.py и проверь test_calc.py",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::AllowWorkspaceBuilds,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !res.blocked,
+        "verified edit+check at step limit must not be marked blocked"
+    );
+    assert!(!res.cancelled);
+    assert_eq!(
+        res.completion_outcome,
+        kaic_harness::agent::CompletionOutcome::VerifiedImplementationIncompleteSummary
+    );
+    assert!(res.telemetry.verified_on_step_limit);
+}
+
+#[tokio::test]
+async fn step_limit_without_post_edit_check_remains_strictly_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("calc.py"), "def add(a, b): return a - b\n").unwrap();
+
+    // Правка сделана на шаге 1, а проверки не было при max_steps=1 -> обязан остаться Blocked!
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "e1",
+                "edit_file",
+                r#"{"path":"calc.py","old_text":"a - b","new_text":"a + b"}"#,
+            ),
+        ),
+    ];
+
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 1,
+        ..AgentLimits::default()
+    };
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Исправь calc.py",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::AllowWorkspaceBuilds,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res.blocked,
+        "unverified edit at step limit must stay blocked"
+    );
+    assert_eq!(
+        res.completion_outcome,
+        kaic_harness::agent::CompletionOutcome::Blocked
+    );
+    assert!(!res.telemetry.verified_on_step_limit);
+}
+
+#[tokio::test]
+async fn fetch_docs_loop_guard_short_circuits_when_only_max_chars_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use an SSRF-blocked IP so the first two calls fail deterministically offline without network,
+    // and verify the 3rd call (only max_chars changed) is short-circuited by [KAIC LOOP GUARD].
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "f1",
+                "fetch_docs",
+                r#"{"url":"https://127.0.0.1/pricing","max_chars":5000}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "f2",
+                "fetch_docs",
+                r#"{"url":"https://127.0.0.1/pricing","max_chars":8000}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "f3",
+                "fetch_docs",
+                r#"{"url":"https://127.0.0.1/pricing","max_chars":10000}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse("/v1/chat/completions", sse_text("Готово")),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 6,
+        allow_external_docs: true,
+        allow_web_search: true,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Проверь цены",
+        &[],
+        AgentPolicy::ReadOnly,
+        ExecPolicy::Disabled,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: false, summary, output_preview, .. })
+            if name == "fetch_docs"
+                && summary.contains("loop guard")
+                && output_preview.contains("[KAIC LOOP GUARD]")
+    )));
+}
+
+#[tokio::test]
+async fn small_model_web_refusal_triggers_automatic_web_search_nudge() {
+    let dir = tempfile::tempdir().unwrap();
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text(
+                "Я не могу проверить новые LLM в реальном времени. Хочешь, чтобы я выполнил поиск через веб?",
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call("w1", "list_files", r#"{"path":"."}"#),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text("Проверил доступные данные."),
+        ),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "granite-4.2-3b".into());
+    let limits = AgentLimits {
+        max_steps: 4,
+        allow_external_docs: false,
+        allow_web_search: true,
+        ..AgentLimits::default()
+    };
+    let mut deltas = String::new();
+    let mut saw_web_nudge_status = false;
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Какие сейчас новые локальные LLM появились?",
+        &[],
+        AgentPolicy::ReadOnly,
+        ExecPolicy::Disabled,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| match ev {
+            AgentStreamEvent::TextDelta(t) => deltas.push_str(&t),
+            AgentStreamEvent::Status(s) if s.contains("запуск web_search") => {
+                saw_web_nudge_status = true;
+            }
+            _ => {}
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked);
+    assert!(saw_web_nudge_status, "expected automatic web_search nudge");
+    assert!(
+        !deltas.contains("не могу проверить"),
+        "refusal text must be buffered and suppressed before nudge, got: {deltas}"
+    );
+    assert!(res.final_text.contains("Проверил доступные данные."));
+}
+
+#[tokio::test]
+async fn dynamic_mode_2_dry_run_skips_uinput_and_guard_blocks_high_risk_combo() {
+    let dir = tempfile::tempdir().unwrap();
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "d1",
+                "os_input",
+                r#"{"action":"click_at","x":100,"y":200,"dry_run":true}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "d2",
+                "os_input",
+                r#"{"action":"key_combo","keys":["alt","f4"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse("/v1/chat/completions", sse_text("Проверено.")),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 5,
+        dynamic_interaction_enabled: true,
+        dynamic_guard: kaic_harness::agent::DynamicGuardMode::Balanced,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Тест dry-run и guard",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::ConfirmUserCode,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: true, output_preview, .. })
+            if name == "os_input" && output_preview.contains("[KAIC DRY RUN]")
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: false, .. })
+            if name == "os_input"
+    )));
+}
+
+#[tokio::test]
+async fn autonomous_mode_nudges_premature_completion_and_blocks_without_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    // Model repeatedly tries to finish with text without writing files, building, or inspecting browser.
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse("/v1/chat/completions", sse_text("Готово!")),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse("/v1/chat/completions", sse_text("Точно готово!")),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse("/v1/chat/completions", sse_text("Финальный ответ!")),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 3,
+        autonomous_mode: true,
+        require_browser_check: true,
+        require_independent_review: false,
+        require_open_browser: false,
+        max_fix_cycles: 2,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Сделай веб-приложение",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res.blocked,
+        "autonomous_mode не должен возвращать успех без сборки и browser_check"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::Blocked { reason })
+            if reason.contains("не выполнены обязательные критерии")
+    )));
+}
+
+#[tokio::test]
+async fn autonomous_mode_recovers_from_build_failure_and_completes_when_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c1",
+                "update_plan",
+                r#"{"goal":"C smoke","steps":[{"id":"1","title":"code","status":"in_progress"}]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c2",
+                "write_file",
+                r#"{"path":"main.c","content":"int main(void){return 0"}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c3",
+                "run_check",
+                r#"{"program":"gcc","args":["main.c","-o","app"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c4",
+                "write_file",
+                r#"{"path":"main.c","content":"int main(void){return 0;}\n"}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "c5",
+                "run_check",
+                r#"{"program":"gcc","args":["main.c","-o","app"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2, 3]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text("Сборка успешно исправлена."),
+        ),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 10,
+        autonomous_mode: true,
+        require_browser_check: false,
+        require_independent_review: false,
+        require_open_browser: false,
+        max_fix_cycles: 3,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Собери C программу",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !res.blocked,
+        "после исправления и успешной сборки задача должна завершиться"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Status(s) if s.contains("фаза=FIX")
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, AgentStreamEvent::Event(AgentEvent::Completed { .. })))
+    );
+}
+
+#[tokio::test]
+async fn semantic_curl_loop_triggers_log_intervention_then_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = Vec::new();
+    for (i, n) in [15, 10, 5, 3, 1].iter().enumerate() {
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})));
+        let args = json!({
+            "program": "bash",
+            "args": ["-c", format!("echo 'canvas ok' | grep canvas | tail -{n}")]
+        })
+        .to_string();
+        replies.push(Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(&format!("loop{i}"), "run_check", &args),
+        ));
+    }
+    replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})));
+    replies.push(Reply::sse(
+        "/v1/chat/completions",
+        sse_text("Понял, прекращаю повторять curl/tail и завершаю анализ."),
+    ));
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 12,
+        max_repeat_failures: 3,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Проверь страницу",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !res.blocked,
+        "после интервенции модель должна суметь сменить стратегию"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Status(s) if s.contains("Loop guard: переданы логи")
+    )));
+}
+
+#[tokio::test]
+async fn repeated_failure_after_edits_escalates_via_failure_tracker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = Vec::new();
+    for i in 0..6 {
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})));
+        let wargs = json!({
+            "path": "app.js",
+            "content": format!("// attempt {i}\n")
+        })
+        .to_string();
+        replies.push(Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(&format!("w{i}"), "write_file", &wargs),
+        ));
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})));
+        let rargs = json!({
+            "program": "bash",
+            "args": ["-c", "echo 'error: syntax error in app.js' >&2; exit 1"]
+        })
+        .to_string();
+        replies.push(Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(&format!("r{i}"), "run_check", &rargs),
+        ));
+    }
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 20,
+        max_repeat_failures: 3,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Почини app.js",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res.blocked,
+        "6 повторов одной и той же ошибки после правок должны остановить цикл"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Status(s) if s.contains("Loop guard: переданы логи")
+    )));
+    assert!(res.final_text.contains("зацикленный повтор"));
+}
+
+#[tokio::test]
+async fn npm_flag_growth_loop_triggers_intervention_with_logs_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = Vec::new();
+    for i in 0..10 {
+        replies.push(Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})));
+        let mut cmd_args = vec![
+            "-C".to_string(),
+            dir.path().display().to_string(),
+            "--offline".to_string(),
+            "create".to_string(),
+            "app".to_string(),
+        ];
+        for _ in 0..i {
+            cmd_args.push("--verbose".to_string());
+        }
+        let args = json!({
+            "program": "npm",
+            "args": cmd_args
+        })
+        .to_string();
+        replies.push(Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(&format!("npm{i}"), "run_check", &args),
+        ));
+    }
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 20,
+        autonomous_mode: true,
+        require_browser_check: false,
+        require_independent_review: false,
+        require_open_browser: false,
+        max_fix_cycles: 6,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Создай React приложение в app/",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res.blocked,
+        "растущие флаги --verbose на падающем npm create должны останавливаться анти-лупом"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Status(s) if s.contains("Loop guard: переданы логи")
+    )));
+    let step_count = events
+        .iter()
+        .filter(|ev| matches!(ev, AgentStreamEvent::Event(AgentEvent::ToolResult { .. })))
+        .count();
+    assert!(
+        step_count <= 9,
+        "ожидалась остановка не позже 9 шагов (а не 17), фактически: {step_count}"
+    );
+}
+
+#[tokio::test]
+async fn first_failure_receives_root_cause_diagnosis_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(app_dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "bad1",
+                "run_check",
+                r#"{"program":"bash","args":["-c","echo 'npm error code ENOENT Could not read package.json' >&2; exit 1"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "good1",
+                "run_check",
+                r#"{"program":"bash","args":["-c","test -f app/package.json && echo ok"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text("Диагноз получен, проверено в каталоге app/."),
+        ),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 10,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Собери проект",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(!res.blocked);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: false, output_preview, .. })
+            if name == "run_check" && output_preview.contains("ДИАГНОСТИКА ПРИЧИНЫ")
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: false, output_preview, .. })
+            if name == "run_check" && output_preview.contains("npm --prefix app")
+    )));
+}
+
+#[tokio::test]
+async fn autonomous_mode_blocks_foreground_dev_server_with_serve_start_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let replies = vec![
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_tool_call(
+                "dev1",
+                "run_check",
+                r#"{"program":"npm","args":["--prefix","app","run","dev","--","--host","0.0.0.0"]}"#,
+            ),
+        ),
+        Reply::json("POST", "/tokenize", json!({"tokens": [1, 2]})),
+        Reply::sse(
+            "/v1/chat/completions",
+            sse_text("Понял, нужно использовать browser_check(serve_start)."),
+        ),
+    ];
+    let (endpoint, _join) = fixture(replies);
+    let mut backend = LocalHttpBackend::new(endpoint, 16384, "test-model".into());
+    let limits = AgentLimits {
+        max_steps: 2,
+        autonomous_mode: true,
+        require_browser_check: false,
+        require_independent_review: false,
+        require_open_browser: false,
+        ..AgentLimits::default()
+    };
+    let mut events = Vec::new();
+    let _res = run_agent_with_policies(
+        &mut backend,
+        dir.path(),
+        "Запусти сервер",
+        &[],
+        AgentPolicy::WorkspaceWrite,
+        ExecPolicy::Unrestricted,
+        limits,
+        &Cancel::default(),
+        &ApprovalGate::deny_all(),
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentStreamEvent::Event(AgentEvent::ToolResult { name, ok: false, output_preview, .. })
+            if name == "run_check" && output_preview.contains("serve_start")
+    )));
 }

@@ -126,7 +126,7 @@ pub fn detect_model_family(model_name: &str, provider: ProviderKind) -> ModelFam
         match provider {
             ProviderKind::AnthropicApi | ProviderKind::ClaudeCli => ModelFamily::Claude,
             ProviderKind::CodexCli => ModelFamily::OpenAi,
-            ProviderKind::AgyCli => ModelFamily::Gemini,
+            ProviderKind::GeminiApi | ProviderKind::AgyCli => ModelFamily::Gemini,
             _ => ModelFamily::Generic,
         }
     }
@@ -187,6 +187,7 @@ pub fn resolve_openai_chat_url(base: &Url) -> Url {
     } else if trimmed.ends_with("/v1")
         || trimmed.ends_with("/openai")
         || trimmed.ends_with("/v1beta/openai")
+        || trimmed.ends_with("/endpoints/openapi")
     {
         format!("{trimmed}/chat/completions")
     } else if trimmed.is_empty() {
@@ -195,6 +196,50 @@ pub fn resolve_openai_chat_url(base: &Url) -> Url {
         format!("{trimmed}/v1/chat/completions")
     };
     u.set_path(&next_path);
+    u
+}
+
+/// Нормализует URL для OpenAI Responses API (`/v1/responses`), не дублируя `/v1`.
+pub fn resolve_openai_responses_url(base: &Url) -> Url {
+    let mut u = base.clone();
+    let trimmed = u.path().trim_end_matches('/');
+    if trimmed.ends_with("/responses") {
+        return u;
+    }
+    let next_path = if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        format!("{prefix}/responses")
+    } else if trimmed.ends_with("/v1")
+        || trimmed.ends_with("/v4")
+        || trimmed.ends_with("/openai")
+        || trimmed.ends_with("/inference")
+        || trimmed.ends_with("/endpoints/openapi")
+    {
+        format!("{trimmed}/responses")
+    } else if trimmed.is_empty() {
+        "/v1/responses".to_string()
+    } else {
+        format!("{trimmed}/v1/responses")
+    };
+    u.set_path(&next_path);
+    u
+}
+
+/// Нормализует URL для нативного Gemini API (`/v1beta/models/{model}:streamGenerateContent?alt=sse`).
+pub fn resolve_gemini_stream_url(base: &Url, model: &str) -> Url {
+    let mut u = base.clone();
+    let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    let trimmed = u.path().trim_end_matches('/');
+    let next_path = if trimmed.ends_with(":streamGenerateContent") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
+        format!("{trimmed}/models/{clean_model}:streamGenerateContent")
+    } else if trimmed.is_empty() {
+        format!("/v1beta/models/{clean_model}:streamGenerateContent")
+    } else {
+        format!("{trimmed}/v1beta/models/{clean_model}:streamGenerateContent")
+    };
+    u.set_path(&next_path);
+    u.set_query(Some("alt=sse"));
     u
 }
 
@@ -303,13 +348,14 @@ pub fn adapt_openai_messages(profile: ModelCompatProfile, messages: &[Value]) ->
     out
 }
 
-/// Собирает тело запроса `/chat/completions` с учётом профиля совместимости модели.
-pub fn build_openai_compat_body(
+/// Собирает тело запроса `/chat/completions` с нативным `reasoning_effort` строго по
+/// возможностям конкретной модели (без искусственных маппингов).
+pub fn build_openai_compat_body_native(
     model: &str,
     messages: &[Value],
     tools: &[Value],
     max_tokens: u32,
-    effort: ReasoningEffort,
+    native_effort: Option<&str>,
 ) -> Value {
     let profile = profile_for(model, ProviderKind::OpenAiCompat);
     let adapted_messages = adapt_openai_messages(profile, messages);
@@ -327,18 +373,33 @@ pub fn build_openai_compat_body(
     if !profile.omit_temperature {
         body["temperature"] = json!(0.2);
     }
-    if effort != ReasoningEffort::Auto && profile.supports_reasoning_effort {
-        let eff = match effort {
-            ReasoningEffort::XHigh => "high",
-            other => other.id(),
-        };
-        body["reasoning_effort"] = json!(eff);
+    if let Some(raw_eff) = native_effort {
+        let caps =
+            super::reasoning::resolve_model_effort_capabilities(ProviderKind::OpenAiCompat, model);
+        if let Some(validated) = caps.validate(raw_eff) {
+            body["reasoning_effort"] = json!(validated);
+        }
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
     }
     body
+}
+
+/// Обратно-совместимая обёртка поверх `build_openai_compat_body_native`.
+pub fn build_openai_compat_body(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: u32,
+    effort: ReasoningEffort,
+) -> Value {
+    let eff = match effort {
+        ReasoningEffort::Auto => None,
+        other => Some(other.id()),
+    };
+    build_openai_compat_body_native(model, messages, tools, max_tokens, eff)
 }
 
 #[cfg(test)]
@@ -516,6 +577,18 @@ mod tests {
         assert!(gpt6.get("max_tokens").is_none());
         assert_eq!(gpt6["reasoning_effort"], "high");
 
+        // gpt-5 поддерживает нативный `minimal`
+        let gpt5 = build_openai_compat_body_native("gpt-5", &msgs, &[], 4096, Some("minimal"));
+        assert_eq!(gpt5["reasoning_effort"], "minimal");
+
+        // o3 НЕ поддерживает xhigh — искусственный маппинг xhigh->high запрещён!
+        let o3_bad = build_openai_compat_body_native("o3", &msgs, &[], 4096, Some("xhigh"));
+        assert!(o3_bad.get("reasoning_effort").is_none());
+
+        // gpt-4o без reasoning_effort — поле отсутствует.
+        let gpt4o = build_openai_compat_body_native("gpt-4o", &msgs, &[], 4096, Some("high"));
+        assert!(gpt4o.get("reasoning_effort").is_none());
+
         let kimi = build_openai_compat_body(
             "kimi-k2.5-thinking",
             &msgs,
@@ -526,8 +599,28 @@ mod tests {
         assert!(kimi.get("temperature").is_none());
         assert_eq!(kimi["max_tokens"], 4096);
 
-        let grok = build_openai_compat_body("grok-4", &msgs, &[], 4096, ReasoningEffort::Medium);
-        assert_eq!(grok["reasoning_effort"], "medium");
+        let grok = build_openai_compat_body_native("grok-3-mini", &msgs, &[], 4096, Some("low"));
+        assert_eq!(grok["reasoning_effort"], "low");
         assert_eq!(grok["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn resolve_openai_chat_url_supports_vertex_ai_regional_and_global() {
+        let regional = Url::parse(
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_openai_chat_url(&regional).as_str(),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi/chat/completions"
+        );
+        let global = Url::parse(
+            "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/global/endpoints/openapi",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_openai_chat_url(&global).as_str(),
+            "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/global/endpoints/openapi/chat/completions"
+        );
     }
 }

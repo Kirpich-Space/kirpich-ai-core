@@ -462,6 +462,53 @@ async fn llama_done_without_text_is_not_chat_success() {
     server.join().unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn agent_photo_counts_and_sends_the_same_image_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("test.png");
+    image::RgbImage::new(8, 4).save(&photo).unwrap();
+    let messages = [json!({"role":"user", "content":"Какой цвет?", "kaic_photo_paths":[photo]})];
+    let (ep, server) = fixture(vec![
+        Reply::json(
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            json!({"input_tokens": 120}),
+        ),
+        Reply {
+            method: "POST",
+            path: "/v1/chat/completions",
+            body: b"data: {\"choices\":[{\"delta\":{\"content\":\"black\"}}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+            status: 200,
+            sse: true,
+        },
+    ]);
+    let answer = kaic_harness::llama::stream_agent_turn(
+        &ep,
+        4096,
+        &messages,
+        &[],
+        64,
+        &Cancel::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.text, "black");
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0].body, requests[1].body);
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let sent = &body["messages"][0];
+    assert!(sent.get("kaic_photo_paths").is_none());
+    assert_eq!(sent["content"][0]["text"], "Какой цвет?");
+    assert!(
+        sent["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+}
+
 #[test]
 fn worker_rejects_second_admission_without_resetting_cancel() {
     use kaic_harness::service::{Job, Worker};

@@ -103,6 +103,10 @@ pub fn is_auxiliary_encoder(filename: &str) -> bool {
         || low.contains("t5_")
         || low.contains("umt5")
         || low.contains("imatrix")
+        || low.starts_with("dflash-")
+        || low.starts_with("dspark-")
+        || low.starts_with("lilicorr-")
+        || low.starts_with("draft-")
         || low.starts_with("qwen3vl_32b_minimax_h3")
 }
 
@@ -257,6 +261,10 @@ impl Model {
 
     pub fn kind(&self) -> ModelKind {
         classify_model(&self.repo, &self.filename)
+    }
+
+    pub fn supports_vision(&self) -> bool {
+        find_model_projector(&self.path).is_some()
     }
 
     pub fn is_generative_media(&self) -> bool {
@@ -547,6 +555,205 @@ pub fn discover_with_hf(root: &Path, data_dir: Option<&Path>) -> (Vec<Model>, Ve
     discover_with_workspace(root, data_dir, None)
 }
 
+fn strip_quant_suffix(stem: &str) -> String {
+    let mut s = stem.to_ascii_lowercase();
+    for suffix in [
+        "-ud-q4_k_xl",
+        "-ud-q4_k_m",
+        "-ud-q3_k_xl",
+        "-q8_0",
+        "-q6_k",
+        "-q5_k_m",
+        "-q5_k_s",
+        "-q5_0",
+        "-q4_k_xl",
+        "-q4_k_m",
+        "-q4_k_s",
+        "-q4_k",
+        "-q4_0",
+        "-q3_k_m",
+        "-bf16",
+        "-f16",
+        "-f32",
+        "-it",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.to_string();
+        }
+    }
+    s
+}
+
+/// Ищет совместимый `mmproj` проектор рядом с файлом модели GGUF.
+pub fn find_model_projector(model_path: &Path) -> Option<PathBuf> {
+    let path = model_path.canonicalize().ok()?;
+    let dir = path.parent()?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let named = dir.join(format!("{stem}.mmproj.gguf"));
+    if named.is_file() {
+        return named.canonicalize().ok();
+    }
+    let projectors: Vec<PathBuf> = dir
+        .read_dir()
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("mmproj-") && name.ends_with(".gguf"))
+                && p.is_file()
+        })
+        .collect();
+    if projectors.len() == 1 {
+        return projectors[0].canonicalize().ok();
+    }
+    let target_key = strip_quant_suffix(&stem);
+    let mut best: Option<(usize, PathBuf)> = None;
+    for p in projectors {
+        let pname = p.file_stem().unwrap_or_default().to_string_lossy();
+        let raw_key = pname.strip_prefix("mmproj-").unwrap_or(&pname);
+        let pkey = strip_quant_suffix(raw_key);
+        let score = if pkey == target_key {
+            1000 + pkey.len()
+        } else if target_key.starts_with(&pkey) || pkey.starts_with(&target_key) {
+            500 + pkey.len().min(target_key.len())
+        } else {
+            0
+        };
+        if score > 0 && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, p));
+        }
+    }
+    best.and_then(|(_, p)| p.canonicalize().ok())
+}
+
+/// Строит запись `Model` для любого существующего `.gguf`-файла (включая подпапки вне `GROUPS`).
+pub fn model_from_local_gguf(path: &Path) -> Result<Model> {
+    let canon = path
+        .canonicalize()
+        .with_context(|| format!("Локальная модель не найдена: {}", path.display()))?;
+    let meta = fs::metadata(&canon)?;
+    if !meta.is_file() || meta.len() < 1024 * 1024 {
+        bail!(
+            "Файл не похож на корректную GGUF-модель: {}",
+            canon.display()
+        );
+    }
+    let filename = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Имя файла модели не UTF-8")?
+        .to_string();
+    let stem = canon
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&filename);
+    let parent_name = canon
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("local");
+    Ok(Model {
+        repo: format!("{parent_name}/{stem}"),
+        filename,
+        path: canon,
+        size: meta.len(),
+        sha256: String::new(),
+        status: "verified-local".into(),
+        generation_tps: None,
+        meets_10_tps: None,
+        chat_exit: None,
+    })
+}
+
+/// Ищет DFlash/draft-сайдкар рядом с целевой моделью (`dflash-*.gguf`, `dspark-*.gguf`, `lilicorr-*.gguf`).
+/// Предпочитает Q8_0, затем Q4_K_M/Q4_K/Q4_0; `.part` и вспомогательные файлы игнорируются.
+pub fn find_model_draft(model_path: &Path) -> Option<PathBuf> {
+    let path = model_path.canonicalize().ok()?;
+    let dir = path.parent()?;
+    let target_name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let target_key = target_name
+        .split('-')
+        .next()
+        .unwrap_or(&target_name)
+        .to_string();
+    let mut candidates: Vec<(u8, u8, String, PathBuf)> = dir
+        .read_dir()
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter_map(|p| {
+            if !p.is_file() || p == path {
+                return None;
+            }
+            let low = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+            let rest = low
+                .strip_prefix("dflash-")
+                .or_else(|| low.strip_prefix("dspark-"))
+                .or_else(|| low.strip_prefix("lilicorr-"))?;
+            if !rest.ends_with(".gguf") || rest.contains(".part") {
+                return None;
+            }
+            let same_family = rest.split('-').next() == Some(target_key.as_str());
+            if !same_family {
+                return None;
+            }
+            let rank = if rest.contains("q8_0") {
+                0
+            } else if rest.contains("q4_k_m") {
+                1
+            } else if rest.contains("q4_k") || rest.contains("q4_0") {
+                2
+            } else if rest.contains("q5") || rest.contains("q6") {
+                3
+            } else {
+                4
+            };
+            Some((rank, u8::from(rest.contains("dspark-")), low, p))
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates
+        .into_iter()
+        .find_map(|(_, _, _, p)| p.canonicalize().ok())
+}
+
+/// Ищет совместимый LoRA-адаптер GGUF (например `qwen4-35b-a3b-multilingual-fix.gguf`).
+pub fn find_model_lora(model_path: &Path, architecture: Option<&str>) -> Option<PathBuf> {
+    let path = model_path.canonicalize().ok()?;
+    let dir = path.parent()?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let named = dir.join(format!("{stem}.lora.gguf"));
+    if named.is_file() {
+        return named.canonicalize().ok();
+    }
+    let fname_low = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let is_qwen4 = architecture.is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp"))
+        || fname_low.contains("qwen4");
+    if is_qwen4 {
+        let local_fix = dir.join("qwen4-35b-a3b-multilingual-fix.gguf");
+        if local_fix.is_file() {
+            return local_fix.canonicalize().ok();
+        }
+        let shared_fix = Path::new(MODEL_ROOT)
+            .join("loras")
+            .join("qwen4-35b-a3b-multilingual-fix.gguf");
+        if shared_fix.is_file() {
+            return shared_fix.canonicalize().ok();
+        }
+    }
+    None
+}
+
 pub fn discover_with_workspace(
     root: &Path,
     data_dir: Option<&Path>,
@@ -558,6 +765,12 @@ pub fn discover_with_workspace(
             if !models.iter().any(|existing| existing.path == m.path) {
                 models.push(m);
             }
+        }
+    }
+    for group in GROUPS {
+        let gdir = root.join(group);
+        if gdir.is_dir() && !gdir.join("progress.json").is_file() {
+            scan_standalone_text_gguf(&gdir, 1, &mut models);
         }
     }
     for llms_dir in collect_llms_dirs(workspace) {
@@ -662,7 +875,7 @@ pub fn profile_from_value(v: &Value, repo: &str) -> Result<Profile> {
     if p.context < 512
         || p.context > 2_097_152
         || !(1..=256).contains(&p.threads)
-        || !["q8_0", "f16", "bf16"].contains(&p.cache.as_str())
+        || !["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "f16", "bf16"].contains(&p.cache.as_str())
     {
         bail!("Небезопасные параметры профиля контекста");
     }
@@ -679,6 +892,59 @@ pub fn live_profile(repo: &str) -> Result<Profile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_from_value_accepts_quantized_kv_cache_and_rejects_unknown() {
+        for cache in ["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "f16", "bf16"] {
+            let v = serde_json::json!({"owner/model": {"context": 65536, "cache": cache, "threads": 8}});
+            assert_eq!(profile_from_value(&v, "owner/model").unwrap().cache, cache);
+        }
+        for bad in ["q2_k", "iq4_xs", ";rm", ""] {
+            let v =
+                serde_json::json!({"owner/model": {"context": 65536, "cache": bad, "threads": 8}});
+            assert!(
+                profile_from_value(&v, "owner/model").is_err(),
+                "expected error for cache={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_matching_mmproj_when_multiple_exist_in_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Qwen3.5-4B-Q5_K_M.gguf");
+        std::fs::write(&target, b"GGUF").unwrap();
+        let expected = dir.path().join("mmproj-Qwen3.5-4B-BF16.gguf");
+        std::fs::write(&expected, b"GGUF").unwrap();
+        std::fs::write(dir.path().join("mmproj-Qwen3.5-2B-BF16.gguf"), b"GGUF").unwrap();
+        std::fs::write(dir.path().join("mmproj-gemma-4-E2B-BF16.gguf"), b"GGUF").unwrap();
+        assert_eq!(
+            find_model_projector(&target),
+            Some(expected.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn finds_dflash_draft_sidecar_next_to_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf");
+        std::fs::write(&target, b"GGUF").unwrap();
+        std::fs::write(
+            dir.path().join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+            b"GGUF",
+        )
+        .unwrap();
+        let q8 = dir.path().join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        std::fs::write(&q8, b"GGUF").unwrap();
+        std::fs::write(dir.path().join("dflash-Qwen4-35B-Q4_K_M.gguf"), b"GGUF").unwrap();
+        std::fs::write(
+            dir.path()
+                .join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf.part"),
+            b"GGUF",
+        )
+        .unwrap();
+        assert_eq!(find_model_draft(&target), Some(q8.canonicalize().unwrap()));
+    }
 
     #[test]
     fn delete_model_removes_file_and_updates_manifest() {

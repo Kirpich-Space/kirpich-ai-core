@@ -10,35 +10,29 @@ pub struct BuiltinSkill {
 pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         id: "kaic-dynamic-mode",
-        description: "Динамический режим KAIC: реальное управление мышкой и клавиатурой Linux/Artix через /dev/uinput (`os_input`).",
-        content: r#"# KAIC Dynamic Mode (Реальное управление мышкой и клавиатурой)
+        description: "Динамический режим KAIC 2.0 (уровень Skydive): наблюдение (observe + AT-SPI2 Set-of-Mark), точное управление мышью/клавиатурой /dev/uinput, drag_drop, clipboard, dry_run и сценарии.",
+        content: r#"# KAIC Dynamic Mode 2.0 (уровень Skydive)
 
 Ты работаешь внутри нативного агентного харнеса KAIC (Pure Rust) на Linux (Artix Linux / runit / Wayland Niri / X11).
 
-## Главный принцип динамического режима
-Смысл динамического режима — **РЕАЛЬНОЕ интерактивное управление мышью и клавиатурой через `/dev/uinput`**, как живой пользователь:
-- Используй инструмент `os_input` (он подключён, когда динамический режим включён и в рамке виден индикатор `· dyn`).
-- **ЗАПРЕЩЕНО** подменять реальный ввод программной генерацией `.docx`/`.html`/Python-скриптов или запуском GUI через `run_check`!
-- `type_text` реально нажимает физические сканкоды клавиатуры (`/dev/uinput`, ЙЦУКЕН и QWERTY) с автоматическим переключением раскладки в Niri (`niri msg action switch-layout`).
-- `move_rel` и `click` реально двигают курсор мыши и кликают кнопками (`left`/`right`/`middle`).
-- `clone_seat` создаёт независимый клон курсора и клавиатуры ядра (`KAIC Seat [seat-1..4]`).
+## Возможности KAIC Dynamic Mode 2.0 (`os_input`)
+- `observe` — быстрый PPM-захват (~25 мс), структурированный список окон Niri, AT-SPI2 бейджи `[1]..[N]` (Set-of-Mark), визуальный diff и перекрестие курсора.
+- `ui_tree` — лёгкий снимок интерактивных контролов окна через AT-SPI2.
+- `click_target(target_id|query)` — точный клик по центру элемента без угадывания пикселей.
+- `move_to`, `click_at`, `double_click_at`, `triple_click_at`, `hover_at`, `drag_drop(x,y,to_x,to_y)`, `scroll_at(x,y,delta,dx)`.
+- `type_text` — реальная посимвольная печать (`/dev/uinput`, ЙЦУКЕН и QWERTY с автопереключением раскладки).
+- `clipboard_read`, `clipboard_write`, `paste_text` — быстрая вставка длинного текста через `wl-clipboard`/`xclip` + Ctrl+V.
+- `wait_screen_change(wait_ms, threshold_pct)` — ожидание визуального отклика без слепого `sleep`.
+- `verify_after: true` — автопроверка изменения экрана после действия (visual diff).
+- `dry_run: true` — превью запланированных точек без физического ввода.
+- `save_workflow` / `list_workflows` / `run_workflow` — переиспользуемые настольные сценарии с проверкой `expect_window`.
+- Опасные действия (`Alt+F4`, `sudo rm -rf`, клики по `Delete`/`Pay`/`Send`) автоматически помечаются как `HighRisk` и требуют подтверждения в режиме `dynamic_guard = balanced|strict`.
 
-## Рекомендуемый быстрый паттерн (`action="batch"`)
-Объединяй последовательность действий в один вызов `os_input(action="batch", steps=[...])`:
-```json
-{
-  "action": "batch",
-  "steps": [
-    {"action": "clone_seat", "seat_id": "seat-1"},
-    {"action": "launch_app", "program": "onlyoffice-desktopeditors", "args": ["--new:word"], "wait_title": "ONLYOFFICE"},
-    {"action": "sleep", "ms": 2200},
-    {"action": "move_rel", "dx": 160, "dy": 110},
-    {"action": "click", "button": "left"},
-    {"action": "type_text", "text": "Заголовок\n\nОсновной текст документа..."}
-  ]
-}
-```
-Если динамический режим сейчас ВЫКЛЮЧЕН (`os_input` отсутствует в списке инструментов), а пользователь просит выполнить задачу в динамическом режиме — честно сообщи: «Динамический режим сейчас выключен. Включи `/dynamic` (в рамке Запрос появится `· dyn`), и я выполню задачу мышкой и клавиатурой через `os_input`.»"#,
+## Главный принцип
+В динамическом режиме **ЗАПРЕЩЕНО** подменять GUI-ввод генерацией `.docx`/`.html`/Python-скриптов или запуском GUI через `run_check`!
+Начинай с `os_input(action="observe")`, действуй через `click_target` / `batch`, проверяй результат через `verify_after: true` или `wait_screen_change`.
+
+Если динамический режим ВЫКЛЮЧЕН — честно сообщи: «Динамический режим сейчас выключен. Включи `/dynamic` (появится `· dyn`), и я выполню задачу мышкой и клавиатурой через `os_input`.»"#,
     },
     BuiltinSkill {
         id: "kaic-onlyoffice-live",
@@ -101,6 +95,22 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
 - При простом вопросе/приветствии отвечай сразу текстом без лишних вызовов инструментов."#,
     },
     BuiltinSkill {
+        id: "kaic-autonomous-web",
+        description: "Автономный цикл разработки и браузерной проверки веб/WebGL-приложений (PLAN → CODE → BUILD → TEST → OBSERVE → REVIEW → FIX → VERIFY → DELIVER).",
+        content: r#"# KAIC Autonomous Web & WebGL Cycle
+
+Работай строго по циклу: **PLAN → CODE → BUILD → TEST → OBSERVE → REVIEW → FIX → VERIFY → DELIVER**.
+
+1. **PLAN**: вызови `update_plan` со списком конкретных этапов.
+2. **CODE**: создай проект в отдельной папке внутри workspace через `write_file`/`edit_file`. Чётко разделяй физические приближения и визуальные эффекты.
+3. **BUILD / TEST**: запусти сборку и тесты через `run_check`. Если возникла ошибка — НЕ возвращай задачу пользователю: прочитай проблемный файл, исправь причину и повтори сборку.
+4. **OBSERVE**: запусти локальный сервер `browser_check(action="serve_start", dir="<dist>")` и выполни `browser_check(action="inspect", url="http://127.0.0.1:<port>/")`. Внимательно проверь консоль, JS-ошибки, WebGL, FPS, drag/wheel/слайдеры, resize и пиксели/скриншот (если модель с vision).
+5. **FIX**: при любом дефекте (ошибка консоли, чёрный кадр, сломанный resize, слабое управление, артефакты) — исправь код, пересобери и повторно выполни `browser_check(action="inspect", ...)`.
+6. **REVIEW**: организуй независимую проверку вторым агентом через `delegate_subtasks` с `role: "reviewer"`, `policy: "read_only"`. При замечаниях исправь и перепроверь.
+7. **VERIFY**: убедись, что сборка, браузерная проверка и ревью пройдены **после последних правок**.
+8. **DELIVER**: открой готовую симуляцию пользователю `browser_check(action="open_in_browser", url="...")` и НЕ останавливай сервер (чтобы пользователь мог сразу взаимодействовать). В итоговом ответе укажи URL, путь проекта, фактические измерения FPS/консоли/пикселей/resize и ограничения."#,
+    },
+    BuiltinSkill {
         id: "kaic-code-engineering",
         description: "Инженерный цикл разработки на C, Rust, Python и Shell внутри KAIC Harness.",
         content: r#"# KAIC Code Engineering
@@ -128,17 +138,13 @@ pub fn render_agent_capabilities_prompt(dynamic_interaction_enabled: bool) -> St
     }
     if dynamic_interaction_enabled {
         out.push_str(
-            "\nСТАТУС ДИНАМИЧЕСКОГО РЕЖИМА KAIC: ВКЛЮЧЁН (`os_input` АКТИВЕН — зрение `screenshot` + точная мышь `move_to`/`click_at` + живая клавиатура `type_text` через `/dev/uinput` и `grim` на Artix/Linux Wayland/X11).\n\
-ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ДИНАМИЧЕСКОГО РЕЖИМА:\n\
-1. В динамическом режиме ВСЕ действия с GUI-приложениями, окнами и документами делай ТОЛЬКО через `os_input` (зрение + мышь + клавиатура), КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО делать программные обходы через `.docx`/`.html`/Python-скрипты или запускать GUI через `run_check`!\n\
-2. Сначала СМОТРИ НА ЭКРАН через `os_input(action=\"screenshot\")` (скриншот экрана автоматически прикрепляется к твоему следующему шагу, ты видишь окна, кнопки, поля и их точные пиксельные координаты `(x, y)`).\n\
-3. Наводи курсор и кликай точно по увиденным координатам через `move_to(x, y)` / `click_at(x, y, button=\"left\")`, а текст печатай живой клавиатурой через `type_text` (сканкоды ЙЦУКЕН/QWERTY с автопереключением раскладки).\n\
-4. Для OnlyOffice: сначала `os_input(action=\"batch\", steps=[{\"action\": \"launch_app\", \"program\": \"onlyoffice-desktopeditors\", \"args\": [\"--new:word\"], \"wait_title\": \"ONLYOFFICE\"}, {\"action\": \"sleep\", \"ms\": 2000}, {\"action\": \"screenshot\"}])` — увидишь лист документа, затем `os_input(action=\"batch\", steps=[{\"action\": \"click_at\", \"x\": ..., \"y\": ...}, {\"action\": \"type_text\", \"text\": \"...\"}, {\"action\": \"screenshot\"}])`!\n",
+            "\nСТАТУС ДИНАМИЧЕСКОГО РЕЖИМА KAIC 2.0: ВКЛЮЧЁН (`os_input`: `observe` + AT-SPI2 [1]..[N] + `click_target`/`click_at`/`drag_drop`/`paste_text`/`wait_screen_change`/`verify_after`/`dry_run` через `/dev/uinput` + `grim`).\n\
+1. ВСЕ GUI-действия выполняй ТОЛЬКО через `os_input` (не подменяй скриптами или `run_check`).\n\
+2. Начинай с `os_input(action=\"observe\")`, кликай через `click_target(target_id)` или `click_at(x, y)`, проверяй результат через `verify_after: true`.\n",
         );
     } else {
         out.push_str(
-            "\nСТАТУС ДИНАМИЧЕСКОГО РЕЖИМА KAIC: ВЫКЛЮЧЕН (`os_input` сейчас отключён).\n\
-ВАЖНО: Ты ЗНАЕШЬ, что в KAIC есть встроенный Динамический режим (реальное управление мышью и клавиатурой через `/dev/uinput` и инструмент `os_input`). Если пользователь просит выполнить задачу именно в динамическом режиме (мышкой/клавиатурой в OnlyOffice или другом GUI), НЕ подменяй это генерацией `.docx`/`.html`/bash-скриптов — сразу коротко ответь пользователю: «Динамический режим сейчас выключен — включи `/dynamic` (справа в рамке Запрос появится `· dyn`), и я выполню задачу мышкой и клавиатурой через `os_input`.»\n",
+            "\nСТАТУС ДИНАМИЧЕСКОГО РЕЖИМА KAIC: ВЫКЛЮЧЕН (`os_input` отключён). При запросе на GUI-управление предложи включить `/dynamic`.\n",
         );
     }
     out

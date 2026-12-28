@@ -536,6 +536,11 @@ fn handle_mock_ollama_conn(
             &mut stream,
             r#"{"message":{"role":"assistant","content":""},"done":true}"#,
         );
+    } else if req_head.contains("APPROVE") && req_head.contains("UNVERIFIED") {
+        send_chunk(
+            &mut stream,
+            r#"{"message":{"role":"assistant","content":"APPROVE"},"done":true}"#,
+        );
     } else {
         let chunks = [
             "Исправил ошибку знака в `calc.rs`:\n\n",
@@ -626,6 +631,76 @@ fn provider_command_opens_searchable_picker_and_saves_selection() {
         serde_json::from_slice(&fs::read(data.join("tui-prefs.json")).unwrap()).unwrap();
     assert_eq!(prefs["last_endpoint"], "https://api.deepseek.com/v1");
     assert_eq!(prefs["last_model"], "");
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn swarm_from_pty_keeps_child_read_only_and_shows_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir(&ws).unwrap();
+    let (endpoint, stop, server) = spawn_mock_ollama_with_first_tool(Some(serde_json::json!({
+        "name": "write_file", "arguments": {"path":"must_not_write.txt", "content":"no"}
+    })));
+    let mut pty = PtySession::spawn(120, 35, &ws, &data, &endpoint, &[], &["--no-color"]);
+    let mut vt = VirtualTerm::new(120, 35);
+    assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(5)));
+    pty.write_input(b"/swarm 3\r");
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "3 агента",
+        Duration::from_secs(4)
+    ));
+    pty.write_input(b"Review the fixture.\r");
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "Патч применён и проверен.",
+        Duration::from_secs(8)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let saved = fs::read(data.join("state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        if saved.is_some_and(|s| s["chats"][0]["messages"][1]["state"] == "готов") {
+            break;
+        }
+        pty.read_available(&mut Vec::new(), Duration::from_millis(40));
+    }
+    assert!(Instant::now() < deadline, "swarm result was not saved");
+    pty.write_input(b"/agents\r");
+    assert!(
+        drain_until(&pty, &mut vt, "Подзадачи хода", Duration::from_secs(5)),
+        "{}",
+        vt.full_lines().join("\n")
+    );
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "#3 · Проверка результата",
+        Duration::from_secs(4)
+    ));
+    pty.write_input(b"/quit\r");
+    assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+    assert!(!ws.join("must_not_write.txt").exists());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(data.join("state.json")).unwrap()).unwrap();
+    let workers = saved["chats"][0]["messages"][1]["subtasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(workers.len(), 3);
+    assert!(
+        workers
+            .iter()
+            .all(|w| w["effective_policy"] == "read_only" && w["verified"] == false)
+    );
+    assert_eq!(workers[0]["title"], "Распределение работы");
+    assert_eq!(workers[1]["title"], "Основной результат");
+    assert_eq!(workers[2]["title"], "Проверка результата");
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
@@ -958,4 +1033,191 @@ fn real_pty_inline_welcome_menus_tool_diff_and_scrollback_across_dimensions() {
 
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
+}
+
+#[test]
+fn console_profiles_fit_short_windows_and_use_supported_controls() {
+    for profile in [
+        "linux", "cons25", "cons25-m", "wsvt25", "wsvt25m", "vt100", "vt220",
+    ] {
+        check_console_profile(profile);
+    }
+}
+
+fn check_console_profile(profile: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let mut pty = PtySession::spawn(
+        36,
+        8,
+        &workspace,
+        &data,
+        "http://127.0.0.1:9",
+        &[("TERM", profile), ("KAIC_TUI_GRAPHICS", "kitty")],
+        &[],
+    );
+    let mut vt = VirtualTerm::new(36, 8);
+    assert!(drain_until(&pty, &mut vt, "Запрос", Duration::from_secs(5)));
+    assert!(
+        !vt.raw_log.contains("\x1b_G"),
+        "{profile} received Kitty graphics"
+    );
+    assert!(
+        !vt.raw_log.contains("38;2;"),
+        "{profile} received truecolor"
+    );
+    assert!(
+        !vt.raw_log.contains('╭'),
+        "Console chrome needs simple borders"
+    );
+
+    assert!(
+        !vt.raw_log.contains("\x1b[?2004"),
+        "{profile} enabled bracketed paste"
+    );
+    if matches!(profile, "cons25" | "cons25-m" | "vt100" | "vt220") {
+        assert!(
+            !vt.raw_log.contains("\x1b[?25l"),
+            "{profile} sent a cursor mode"
+        );
+    }
+
+    pty.write_input(b"\x13"); // Ctrl+S
+    assert!(
+        drain_until(
+            &pty,
+            &mut vt,
+            "> Модель и провайдер",
+            Duration::from_secs(3)
+        ),
+        "{}",
+        vt.visible_lines().join("\n")
+    );
+    pty.write_input(b"\x1b[A"); // wraps from the first to last option
+    assert!(
+        drain_until(&pty, &mut vt, "> Динамический", Duration::from_secs(3)),
+        "{}",
+        vt.visible_lines().join("\n")
+    );
+
+    pty.write_input(b"\x1b");
+    assert!(drain_until(&pty, &mut vt, "Запрос", Duration::from_secs(3)));
+    if profile.starts_with("cons25") {
+        pty.write_input(b"abc\x1b[D\x7f");
+        assert!(drain_until(&pty, &mut vt, "ab|", Duration::from_secs(3)));
+        pty.write_input(b"\x08");
+        assert!(drain_until(&pty, &mut vt, "> a|", Duration::from_secs(3)));
+        pty.write_input(b"\x1b");
+        assert!(drain_until(
+            &pty,
+            &mut vt,
+            "Введите",
+            Duration::from_secs(3)
+        ));
+    }
+    pty.write_input(b"/quit\r");
+    assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+    assert!(!vt.saw_alt_screen);
+}
+
+#[test]
+fn multiline_composer_keeps_cursor_in_view_when_editing_first_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let mut pty = PtySession::spawn(38, 9, &workspace, &data, "http://127.0.0.1:9", &[], &[]);
+    let mut vt = VirtualTerm::new(38, 9);
+    assert!(drain_until(&pty, &mut vt, "❯", Duration::from_secs(5)));
+    let draft =
+        "first-row\nline-two\nline-three\nline-four\nline-five\nline-six\nline-seven\nlast-row";
+    pty.write_input(format!("\x1b[200~{draft}\x1b[201~").as_bytes());
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "last-row",
+        Duration::from_secs(3)
+    ));
+    pty.write_input("\x1b[D".repeat(draft.len() - "first-row".len()).as_bytes());
+    assert!(
+        drain_until(&pty, &mut vt, "first-row▏", Duration::from_secs(3)),
+        "{}",
+        vt.visible_lines().join("\n")
+    );
+    assert!(
+        vt.visible_lines()
+            .iter()
+            .any(|line| line.contains("Запрос"))
+    );
+    pty.write_input(b"\x1b"); // clear draft
+    std::thread::sleep(Duration::from_millis(95));
+    pty.write_input(b"/quit\r");
+    assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn dumb_terminal_runs_line_commands_without_screen_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let mut pty = PtySession::spawn(
+        36,
+        8,
+        &workspace,
+        &data,
+        "http://127.0.0.1:9",
+        &[("TERM", "dumb")],
+        &[],
+    );
+    let mut vt = VirtualTerm::new(36, 8);
+    pty.write_input("/memory list\n".as_bytes());
+    assert!(drain_until(
+        &pty,
+        &mut vt,
+        "Заметок не найдено.",
+        Duration::from_secs(3)
+    ));
+    assert!(!vt.raw_log.contains('\x1b'), "{}", vt.raw_log);
+    pty.write_input(b"/quit\n");
+    assert_eq!(pty.wait_exit(Duration::from_secs(5)), Some(0));
+}
+
+#[test]
+fn subscription_connect_does_not_echo_or_save_cancelled_go_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let data = tmp.path().join("data");
+    let (endpoint, stop, server) = spawn_mock_ollama();
+    let mut pty = PtySession::spawn(100, 30, &ws, &data, &endpoint, &[], &["--no-color"]);
+    let mut vt = VirtualTerm::new(100, 30);
+    let timeout = Duration::from_secs(5);
+    assert!(drain_until(&pty, &mut vt, "❯", timeout));
+    pty.write_input(b"/subscriptions connect go\r");
+    assert!(drain_until(&pty, &mut vt, "скрытом поле", timeout));
+    pty.write_input(b"\x1b[200~fixture-private-key-pty\x1b[201~");
+    let mut bytes = Vec::new();
+    pty.read_available(&mut bytes, Duration::from_millis(180));
+    assert!(!String::from_utf8_lossy(&bytes).contains("fixture-private-key"));
+    vt.feed(&bytes);
+    pty.write_input(b"\x1b");
+    thread::sleep(Duration::from_millis(150));
+    pty.write_input(b"/subscriptions status go\r");
+    assert!(drain_until(&pty, &mut vt, "Нужен персональный", timeout));
+    assert!(!vt.full_lines().join("\n").contains("fixture-private-key"));
+    pty.write_input(b"/quit\r");
+    assert_eq!(pty.wait_exit(timeout), Some(0));
+    assert!(!data.join("subscription-go.json").exists());
+    for name in ["state.json", "tui-prefs.json"] {
+        let saved = fs::read_to_string(data.join(name)).unwrap_or_default();
+        assert!(!saved.contains("fixture-private-key"));
+    }
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
 }
