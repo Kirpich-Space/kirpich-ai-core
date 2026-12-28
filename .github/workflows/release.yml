@@ -191,7 +191,7 @@ jobs:
   macos:
     name: build (macos arm64 + x86_64)
     if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'macos')
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: Resolve release ref
@@ -226,14 +226,21 @@ jobs:
         run: |
           set -eu
           commit="$(git rev-parse HEAD)"
+          host_arch="$(uname -m)"
+          echo "Host architecture: $host_arch"
           mkdir -p dist
 
           cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target aarch64-apple-darwin --bin kaic
           bin_arm="Harness/target/aarch64-apple-darwin/release/kaic"
           file "$bin_arm"
-          "$bin_arm" --version
-          "$bin_arm" --help >/dev/null
-          "$bin_arm" doctor --json >/dev/null
+          if [ "$host_arch" = "arm64" ]; then
+            "$bin_arm" --version
+            "$bin_arm" --help >/dev/null
+            "$bin_arm" doctor --json >/dev/null
+          else
+            file "$bin_arm" | grep -qi arm64
+            echo "Cross-compiled arm64 Mach-O verified via file"
+          fi
           name="kaic-harness-${TAG}-macos-arm64"
           mkdir -p "stage/$name"
           install -m755 "$bin_arm" "stage/$name/kaic"
@@ -244,13 +251,18 @@ jobs:
           cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target x86_64-apple-darwin --bin kaic
           bin_x64="Harness/target/x86_64-apple-darwin/release/kaic"
           file "$bin_x64"
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+          if [ "$host_arch" = "x86_64" ]; then
+            "$bin_x64" --version
+            "$bin_x64" --help >/dev/null
+            "$bin_x64" doctor --json >/dev/null
+          elif arch -x86_64 /usr/bin/true 2>/dev/null; then
             echo "Rosetta 2 available: verifying x86_64 binary"
             arch -x86_64 "$bin_x64" --version
             arch -x86_64 "$bin_x64" --help >/dev/null
             arch -x86_64 "$bin_x64" doctor --json >/dev/null
           else
-            echo "Rosetta 2 unavailable: x86_64 binary cross-compiled and Mach-O verified only"
+            file "$bin_x64" | grep -qi x86_64
+            echo "Cross-compiled x86_64 Mach-O verified via file"
           fi
           name="kaic-harness-${TAG}-macos-x86_64"
           mkdir -p "stage/$name"
