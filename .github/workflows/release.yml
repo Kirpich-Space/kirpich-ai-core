@@ -1,0 +1,81 @@
+name: Release KAIC Harness
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build:
+    name: build (linux-x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.95
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Version check
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Harness/Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_ENV"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Harness version ${version}" >&2
+            exit 1
+          fi
+      - name: Build
+        run: cargo +1.95.0 build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+      - name: Check binary
+        run: |
+          bin=Harness/target/release/kaic
+          "$bin" --version
+          "$bin" --help >/dev/null
+      - name: Package
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || tag="snapshot"
+          name="kaic-harness-${tag}-linux-x86_64"
+          mkdir -p "dist/$name"
+          install -m755 Harness/target/release/kaic "dist/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "dist/$name/"
+          printf '%s\n' "$GITHUB_SHA" > "dist/$name/SOURCE_COMMIT"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kaic-linux-x86_64
+          path: dist
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" \
+              --title "KAIC Harness ${tag}" \
+              --notes "Built by CI from the tagged commit. See Harness/README.md and Harness/SUBSCRIPTIONS.ru.md."
+          fi
