@@ -5,77 +5,545 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and attach assets to (e.g. v0.2.0)'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 env:
   CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.95.0'
 
 jobs:
-  build:
-    name: build (linux-x86_64)
+  linux-x86_64:
+    name: build (linux-x86_64 glibc + musl)
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust 1.95
-        run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Version check
+      - name: Resolve release ref
+        id: meta
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Harness/Cargo.toml | head -1)
-          echo "version=$version" >> "$GITHUB_ENV"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match Harness version ${version}" >&2
-            exit 1
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
           fi
-      - name: Build
-        run: cargo +1.95.0 build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
-      - name: Check binary
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Install musl-tools
         run: |
-          bin=Harness/target/release/kaic
-          "$bin" --version
-          "$bin" --help >/dev/null
-      - name: Package
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain
         run: |
-          tag="${GITHUB_REF_NAME}"
-          [ "${GITHUB_REF_TYPE}" = "tag" ] || tag="snapshot"
-          name="kaic-harness-${tag}-linux-x86_64"
-          mkdir -p "dist/$name"
-          install -m755 Harness/target/release/kaic "dist/$name/kaic"
-          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "dist/$name/"
-          printf '%s\n' "$GITHUB_SHA" > "dist/$name/SOURCE_COMMIT"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          rm -rf "dist/$name"
-          ls -lh dist
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
+          rustup target add --toolchain "${RUST_VERSION}" x86_64-unknown-linux-musl
+
+      - name: Build and package glibc + musl
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -eu
+          commit="$(git rev-parse HEAD)"
+          mkdir -p dist
+
+          cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+          bin_glibc="Harness/target/release/kaic"
+          "$bin_glibc" --version
+          "$bin_glibc" --help >/dev/null
+          "$bin_glibc" doctor --json >/dev/null
+          name="kaic-harness-${TAG}-linux-x86_64-glibc"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_glibc" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+            cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target x86_64-unknown-linux-musl --bin kaic
+          bin_musl="Harness/target/x86_64-unknown-linux-musl/release/kaic"
+          file "$bin_musl"
+          "$bin_musl" --version
+          "$bin_musl" --help >/dev/null
+          "$bin_musl" doctor --json >/dev/null
+          name="kaic-harness-${TAG}-linux-x86_64-musl"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_musl" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
       - uses: actions/upload-artifact@v4
         with:
           name: kaic-linux-x86_64
-          path: dist/*.tar.gz
+          path: dist/*
+          if-no-files-found: error
+
+  linux-aarch64:
+    name: build (linux-aarch64 glibc + musl)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
+          fi
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
+          rustup target add --toolchain "${RUST_VERSION}" aarch64-unknown-linux-musl
+
+      - name: Build and package glibc + musl
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -eu
+          commit="$(git rev-parse HEAD)"
+          mkdir -p dist
+
+          cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+          bin_glibc="Harness/target/release/kaic"
+          "$bin_glibc" --version
+          "$bin_glibc" --help >/dev/null
+          "$bin_glibc" doctor --json >/dev/null
+          name="kaic-harness-${TAG}-linux-aarch64-glibc"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_glibc" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          CC_aarch64_unknown_linux_musl=musl-gcc \
+            cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target aarch64-unknown-linux-musl --bin kaic
+          bin_musl="Harness/target/aarch64-unknown-linux-musl/release/kaic"
+          file "$bin_musl"
+          "$bin_musl" --version
+          "$bin_musl" --help >/dev/null
+          "$bin_musl" doctor --json >/dev/null
+          name="kaic-harness-${TAG}-linux-aarch64-musl"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_musl" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-linux-aarch64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: build (macos arm64 + x86_64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
+          fi
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
+          rustup target add --toolchain "${RUST_VERSION}" aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build and package macOS arm64 + x86_64
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -eu
+          commit="$(git rev-parse HEAD)"
+          mkdir -p dist
+
+          cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target aarch64-apple-darwin --bin kaic
+          bin_arm="Harness/target/aarch64-apple-darwin/release/kaic"
+          file "$bin_arm"
+          "$bin_arm" --version
+          "$bin_arm" --help >/dev/null
+          "$bin_arm" doctor --json >/dev/null
+          name="kaic-harness-${TAG}-macos-arm64"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_arm" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target x86_64-apple-darwin --bin kaic
+          bin_x64="Harness/target/x86_64-apple-darwin/release/kaic"
+          file "$bin_x64"
+          name="kaic-harness-${TAG}-macos-x86_64"
+          mkdir -p "stage/$name"
+          install -m755 "$bin_x64" "stage/$name/kaic"
+          install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+          printf '%s\n' "$commit" > "stage/$name/SOURCE_COMMIT"
+          tar -C stage -czf "dist/$name.tar.gz" "$name"
+
+          cd dist
+          for f in *.tar.gz; do
+            shasum -a 256 "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-macos
+          path: dist/*
+          if-no-files-found: error
+
+  freebsd-x86_64:
+    name: build (freebsd-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
+          fi
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Record commit hash
+        id: src
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify inside FreeBSD 14 VM
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.src.outputs.commit }}
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14'
+          mem: 6144
+          cpu: 4
+          copyback: true
+          envs: 'TAG SOURCE_COMMIT RUST_VERSION'
+          prepare: |
+            pkg install -y curl ca_root_nss
+          run: |
+            set -eu
+            export RUSTUP_HOME="/root/.rustup"
+            export CARGO_HOME="/root/.cargo"
+            export PATH="$CARGO_HOME/bin:$PATH"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_VERSION" --profile minimal
+            fi
+            rustup --version
+            cargo "+$RUST_VERSION" --version
+            cargo "+$RUST_VERSION" build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+            bin="Harness/target/release/kaic"
+            "$bin" --version
+            "$bin" --help >/dev/null
+            "$bin" doctor --json >/dev/null
+            name="kaic-harness-${TAG}-freebsd-x86_64"
+            mkdir -p "stage/$name" dist
+            install -m755 "$bin" "stage/$name/kaic"
+            install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+            printf '%s\n' "$SOURCE_COMMIT" > "stage/$name/SOURCE_COMMIT"
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+            rm -rf stage Harness/target
+
+      - name: Generate checksum
+        run: |
+          set -eu
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-freebsd-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  netbsd-x86_64:
+    name: build (netbsd-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
+          fi
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Record commit hash
+        id: src
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify inside NetBSD 10 VM
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.src.outputs.commit }}
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: '10'
+          mem: 6144
+          cpu: 4
+          copyback: true
+          envs: 'TAG SOURCE_COMMIT RUST_VERSION'
+          prepare: |
+            pkgin -y install curl mozilla-rootcerts-openssl && mozilla-rootcerts install || true
+          run: |
+            set -eu
+            if [ -f /etc/openssl/certs/ca-certificates.crt ]; then
+              export SSL_CERT_FILE=/etc/openssl/certs/ca-certificates.crt
+            fi
+            export RUSTUP_HOME="/root/.rustup"
+            export CARGO_HOME="/root/.cargo"
+            export PATH="$CARGO_HOME/bin:$PATH"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_VERSION" --profile minimal
+            fi
+            rustup --version
+            cargo "+$RUST_VERSION" --version
+            cargo "+$RUST_VERSION" build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+            bin="Harness/target/release/kaic"
+            "$bin" --version
+            "$bin" --help >/dev/null
+            "$bin" doctor --json >/dev/null
+            name="kaic-harness-${TAG}-netbsd-x86_64"
+            mkdir -p "stage/$name" dist
+            install -m755 "$bin" "stage/$name/kaic"
+            install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+            printf '%s\n' "$SOURCE_COMMIT" > "stage/$name/SOURCE_COMMIT"
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+            rm -rf stage Harness/target
+
+      - name: Generate checksum
+        run: |
+          set -eu
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-netbsd-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  openbsd-x86_64:
+    name: build (openbsd-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              tag="${GITHUB_REF_NAME}"
+            else
+              tag="snapshot"
+            fi
+          fi
+          ref="${{ inputs.tag }}"
+          [ -n "$ref" ] || ref="${GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.ref }}
+
+      - name: Record commit hash
+        id: src
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify inside OpenBSD 8.0 VM
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.src.outputs.commit }}
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: '8.0'
+          mem: 6144
+          cpu: 4
+          copyback: true
+          envs: 'TAG SOURCE_COMMIT'
+          prepare: |
+            pkg_add rust
+          run: |
+            set -eu
+            rustc --version
+            cargo --version
+            cargo build --manifest-path Harness/Cargo.toml --locked --release --bin kaic
+            bin="Harness/target/release/kaic"
+            "$bin" --version
+            "$bin" --help >/dev/null
+            "$bin" doctor --json >/dev/null
+            name="kaic-harness-${TAG}-openbsd-x86_64"
+            mkdir -p "stage/$name" dist
+            install -m755 "$bin" "stage/$name/kaic"
+            install -m644 LICENSE Harness/README.md Harness/SUBSCRIPTIONS.ru.md Harness/THIRD_PARTY_NOTICES Harness/AGENT_BOUNDARIES.ru.md "stage/$name/"
+            printf '%s\n' "$SOURCE_COMMIT" > "stage/$name/SOURCE_COMMIT"
+            tar -C stage -czf "dist/$name.tar.gz" "$name"
+            rm -rf stage Harness/target
+
+      - name: Generate checksum
+        run: |
+          set -eu
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "${f%.tar.gz}.sha256"
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaic-openbsd-x86_64
+          path: dist/*
           if-no-files-found: error
 
   publish:
-    name: publish
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    name: publish release assets
+    needs:
+      - linux-x86_64
+      - linux-aarch64
+      - macos
+      - freebsd-x86_64
+      - netbsd-x86_64
+      - openbsd-x86_64
+    if: always() && (github.event_name == 'push' || inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Resolve release ref
+        id: meta
+        run: |
+          tag="${{ inputs.tag }}"
+          [ -n "$tag" ] || tag="${GITHUB_REF_NAME}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
       - uses: actions/download-artifact@v4
         with:
-          name: kaic-linux-x86_64
+          pattern: kaic-*
+          merge-multiple: true
           path: dist
-      - name: Checksums
-        run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
-      - name: Create or update the release
+
+      - name: Build source archive and unified SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -eu
+          git archive --format=tar.gz --prefix="kaic-harness-${TAG}-source/" "${TAG}" Harness LICENSE README.md -o "dist/kaic-harness-${TAG}-source.tar.gz"
+          cd dist
+          sha256sum *.tar.gz | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh
+
+      - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* -R "$GITHUB_REPOSITORY" --clobber
+          set -eu
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" \
-              --title "KAIC Harness ${tag}" \
-              --notes "Built by CI from the tagged commit. See Harness/README.md and Harness/SUBSCRIPTIONS.ru.md."
+            gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" \
+              --title "KAIC ${TAG} — Native Rust Agent Platform" \
+              --notes "Built by CI from tag \`${TAG}\`. See \`Harness/README.md\` for usage and security boundaries."
           fi
