@@ -10,6 +10,11 @@ on:
         description: 'Existing git tag to build and attach assets to (e.g. v0.2.0)'
         required: false
         type: string
+      only:
+        description: 'Comma-separated jobs to run (e.g. netbsd,macos) or "all"'
+        required: false
+        default: 'all'
+        type: string
 
 permissions:
   contents: read
@@ -21,6 +26,7 @@ env:
 jobs:
   linux-x86_64:
     name: build (linux-x86_64 glibc + musl)
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'linux-x86_64')
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -102,6 +108,7 @@ jobs:
 
   linux-aarch64:
     name: build (linux-aarch64 glibc + musl)
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'linux-aarch64')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -183,7 +190,8 @@ jobs:
 
   macos:
     name: build (macos arm64 + x86_64)
-    runs-on: macos-15
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'macos')
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - name: Resolve release ref
@@ -236,6 +244,14 @@ jobs:
           cargo "+${RUST_VERSION}" build --manifest-path Harness/Cargo.toml --locked --release --target x86_64-apple-darwin --bin kaic
           bin_x64="Harness/target/x86_64-apple-darwin/release/kaic"
           file "$bin_x64"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta 2 available: verifying x86_64 binary"
+            arch -x86_64 "$bin_x64" --version
+            arch -x86_64 "$bin_x64" --help >/dev/null
+            arch -x86_64 "$bin_x64" doctor --json >/dev/null
+          else
+            echo "Rosetta 2 unavailable: x86_64 binary cross-compiled and Mach-O verified only"
+          fi
           name="kaic-harness-${TAG}-macos-x86_64"
           mkdir -p "stage/$name"
           install -m755 "$bin_x64" "stage/$name/kaic"
@@ -257,6 +273,7 @@ jobs:
 
   freebsd-x86_64:
     name: build (freebsd-x86_64)
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'freebsd')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -337,6 +354,7 @@ jobs:
 
   netbsd-x86_64:
     name: build (netbsd-x86_64)
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'netbsd')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -376,15 +394,37 @@ jobs:
           copyback: true
           envs: 'TAG SOURCE_COMMIT RUST_VERSION'
           prepare: |
-            pkgin -y install curl mozilla-rootcerts-openssl && mozilla-rootcerts install || true
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+            certctl rehash || true
+            if ! command -v curl >/dev/null 2>&1; then
+              pkg_add curl \
+                || PKG_PATH="https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/10.0/All" pkg_add curl \
+                || PKG_PATH="http://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/10.0/All" pkg_add curl
+            fi
+            (pkg_add mozilla-rootcerts-openssl \
+              || PKG_PATH="https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/10.0/All" pkg_add mozilla-rootcerts-openssl \
+              || PKG_PATH="http://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/10.0/All" pkg_add mozilla-rootcerts-openssl) || true
+            if command -v mozilla-rootcerts >/dev/null 2>&1; then
+              mozilla-rootcerts install || true
+            fi
           run: |
             set -eu
-            if [ -f /etc/openssl/certs/ca-certificates.crt ]; then
-              export SSL_CERT_FILE=/etc/openssl/certs/ca-certificates.crt
-            fi
             export RUSTUP_HOME="/root/.rustup"
             export CARGO_HOME="/root/.cargo"
-            export PATH="$CARGO_HOME/bin:$PATH"
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$CARGO_HOME/bin:$PATH"
+            for ca in /etc/openssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt /usr/pkg/etc/openssl/certs/ca-certificates.crt; do
+              if [ -f "$ca" ]; then
+                export SSL_CERT_FILE="$ca"
+                export CURL_CA_BUNDLE="$ca"
+                break
+              fi
+            done
+            if [ -z "${SSL_CERT_FILE:-}" ] && [ -d /etc/openssl/certs ]; then
+              export SSL_CERT_DIR=/etc/openssl/certs
+            fi
+            uname -a
+            command -v curl
+            cc --version
             if ! command -v rustup >/dev/null 2>&1; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_VERSION" --profile minimal
             fi
@@ -420,6 +460,7 @@ jobs:
 
   openbsd-x86_64:
     name: build (openbsd-x86_64)
+    if: github.event_name == 'push' || inputs.only == '' || inputs.only == 'all' || contains(inputs.only, 'openbsd')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -521,18 +562,27 @@ jobs:
         with:
           pattern: kaic-*
           merge-multiple: true
-          path: dist
+          path: new_dist
 
       - name: Build source archive and unified SHA256SUMS
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -eu
-          git archive --format=tar.gz --prefix="kaic-harness-${TAG}-source/" "${TAG}" Harness LICENSE README.md -o "dist/kaic-harness-${TAG}-source.tar.gz"
-          cd dist
-          sha256sum *.tar.gz | tee SHA256SUMS
-          sha256sum -c SHA256SUMS
-          ls -lh
+          mkdir -p new_dist all_dist
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.tar.gz' -D all_dist || true
+          fi
+          cp -f new_dist/* all_dist/ 2>/dev/null || true
+          if [ ! -f "all_dist/kaic-harness-${TAG}-source.tar.gz" ] || [ -z "$ONLY" ] || [ "$ONLY" = "all" ]; then
+            git archive --format=tar.gz --prefix="kaic-harness-${TAG}-source/" "${TAG}" Harness LICENSE README.md -o "new_dist/kaic-harness-${TAG}-source.tar.gz"
+            cp -f "new_dist/kaic-harness-${TAG}-source.tar.gz" all_dist/
+          fi
+          (cd all_dist && LC_ALL=C sh -c 'sha256sum *.tar.gz' | tee SHA256SUMS && sha256sum -c SHA256SUMS)
+          cp -f all_dist/SHA256SUMS new_dist/SHA256SUMS
+          ls -lh new_dist all_dist
 
       - name: Upload assets to GitHub Release
         env:
@@ -541,9 +591,9 @@ jobs:
         run: |
           set -eu
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" new_dist/* -R "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" new_dist/* -R "$GITHUB_REPOSITORY" \
               --title "KAIC ${TAG} — Native Rust Agent Platform" \
               --notes "Built by CI from tag \`${TAG}\`. See \`Harness/README.md\` for usage and security boundaries."
           fi
